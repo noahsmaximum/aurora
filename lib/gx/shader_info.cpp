@@ -476,6 +476,9 @@ gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRa
   // scene gets the eye camera; orthographic (HUD/2D) and offscreen (shadow/aux,
   // light-relative) passes keep the game's projection so they match in both eyes.
   if (xr::stereo_active() && g_gxState.projType == GX_PERSPECTIVE && !gfx::is_offscreen()) {
+    // This is a main camera (on-screen perspective) draw -> the scene has begun. Offscreen
+    // passes opened after this point are view-dependent (bloom/water/dash), not shadows.
+    gfx::note_main_scene_draw();
     for (int eye = 0; eye < 2; ++eye) {
       auto [eyeBuf, eyeRange] = gfx::map_uniform(info.uniformSize);
       std::memcpy(eyeBuf.data(), buf.data(), range.size);

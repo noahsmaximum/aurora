@@ -240,6 +240,9 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
 void begin_offscreen(uint32_t width, uint32_t height);
 void end_offscreen();
 bool is_offscreen() noexcept;
+// Mark that the main camera (on-screen perspective) scene has begun rendering this frame.
+// Lets begin_offscreen classify later offscreen passes as view-dependent vs shadow/prepass.
+void note_main_scene_draw() noexcept;
 uint32_t get_sample_count() noexcept;
 void clear_caches() noexcept;
 

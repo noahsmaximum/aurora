@@ -80,6 +80,7 @@ struct XrState {
   bool stereoEnabled = false;     // AURORA_VR_STEREO=1 -> render the scene per-eye
   float gameUnitsPerMeter = 100.f; // AURORA_VR_SCALE (TP world scale is unknown; tune in headset)
   float ipdScale = 1.f;           // AURORA_VR_IPD_SCALE -> scales only the inter-eye separation
+  bool skipShadows = true;        // AURORA_VR_SKIP_SHADOWS -> skip eye-independent shadow/prepass for eye 1
   // Per-frame XR state (between begin_frame and end_frame).
   bool frameBegun = false;        // xrBeginFrame issued; must be matched by xrEndFrame
   bool shouldRender = false;      // frameState.shouldRender
@@ -661,8 +662,11 @@ void begin_frame() noexcept {
         g.ipdScale = f;
       }
     }
-    Log.info("OpenXR stereo render-twice {} (AURORA_VR_SCALE={} units/m, AURORA_VR_IPD_SCALE={})",
-             g.stereoEnabled ? "ENABLED" : "disabled (mono copy)", g.gameUnitsPerMeter, g.ipdScale);
+    if (const char* v = std::getenv("AURORA_VR_SKIP_SHADOWS")) {
+      g.skipShadows = v[0] != '0';
+    }
+    Log.info("OpenXR stereo render-twice {} (AURORA_VR_SCALE={} units/m, AURORA_VR_IPD_SCALE={}, skipShadows={})",
+             g.stereoEnabled ? "ENABLED" : "disabled (mono copy)", g.gameUnitsPerMeter, g.ipdScale, g.skipShadows);
   }
 
   poll_events();
@@ -713,12 +717,12 @@ void render_frame(wgpu::CommandEncoder& enc) noexcept {
   g.accessOpen = true;
   for (uint32_t eye = 0; eye < 2; ++eye) {
     g.activeEye = static_cast<int>(eye);
-    // Render the full pass list for BOTH eyes. We can't skip offscreen passes for the
-    // second eye: many (bloom, glow, the Epona dash effect, water, etc.) are
-    // view-dependent — they read that eye's framebuffer or render from the camera, so
-    // reusing eye 0's buffers makes them stale / off-center / one-eye-only. Only shadow
-    // maps are truly eye-independent, and we can't cheaply tell them apart, so render all.
-    gfx::render(enc, /*clearPasses=*/eye == 1);
+    // Eye 0 renders everything. For eye 1 we skip only the eye-INDEPENDENT passes
+    // (shadow/prepass that began before the main camera scene); view-dependent offscreen
+    // effects (bloom/water/dash, opened during/after the scene) still render per-eye.
+    // Gated by AURORA_VR_SKIP_SHADOWS so it can be disabled if anything looks wrong.
+    const bool skip = eye == 1 && g.skipShadows;
+    gfx::render(enc, /*clearPasses=*/eye == 1, /*skipEyeIndependent=*/skip);
     record_present_to_eye(enc, eye);
   }
   g.activeEye = -1;

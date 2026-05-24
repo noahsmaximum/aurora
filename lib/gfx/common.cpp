@@ -146,15 +146,21 @@ struct RenderPass {
   CommandList commands;
   bool clearColor = true;
   bool clearDepth = true;
-  // Offscreen (shadow/reflection/aux) pass rendered to a scratch target, not the EFB.
-  // These are eye-independent (no per-eye projection), so the stereo path renders them
-  // only for the first eye and reuses the result for the second.
+  // Offscreen pass rendered to a scratch target, not the EFB.
   bool offscreen = false;
+  // Eye-independent offscreen pass (shadow/light prepass that began BEFORE the main
+  // camera scene): identical for both eyes, so the stereo path can render it once (eye 0)
+  // and skip it for eye 1. View-dependent offscreen effects (bloom/water/dash, which begin
+  // during/after the main scene) are NOT flagged and render per-eye.
+  bool eyeIndependent = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
 };
 static std::vector<RenderPass> g_renderPasses;
 static u32 g_currentRenderPass = UINT32_MAX;
 static bool g_inOffscreen = false;
+// Set once the main camera (perspective, on-screen) scene starts this frame; used to
+// classify subsequent offscreen passes as view-dependent rather than shadow/prepass.
+static bool g_mainSceneStarted = false;
 static std::optional<RenderPass> g_suspendedEfbPass;
 static Viewport g_suspendedEfbViewport;
 static ClipRect g_suspendedEfbScissor;
@@ -323,6 +329,8 @@ void queue_palette_conv(tex_palette_conv::ConvRequest req) {
 
 bool is_offscreen() noexcept { return g_inOffscreen; }
 
+void note_main_scene_draw() noexcept { g_mainSceneStarted = true; }
+
 uint32_t get_sample_count() noexcept {
   CHECK(g_currentRenderPass != UINT32_MAX, "get_sample_count called outside of a frame");
   return g_renderPasses[g_currentRenderPass].msaaSamples;
@@ -420,6 +428,8 @@ void begin_offscreen(uint32_t width, uint32_t height) {
       .clearColor = true,
       .clearDepth = true,
       .offscreen = true,
+      // Began before the main camera scene -> treat as eye-independent (shadow/prepass).
+      .eyeIndependent = !g_mainSceneStarted,
   };
   g_renderPasses.emplace_back(std::move(newPass));
   ++g_currentRenderPass;
@@ -679,6 +689,7 @@ bool begin_frame() {
   g_drawCallCount = 0;
   g_mergedDrawCallCount = 0;
   g_suspendedEfbPass.reset();
+  g_mainSceneStarted = false;
 
   g_renderPasses.emplace_back();
   set_efb_targets(g_renderPasses[0]);
@@ -767,10 +778,11 @@ void render(wgpu::CommandEncoder& cmd, bool clearPasses, bool skipEyeIndependent
   ZoneScoped;
   for (u32 i = 0; i < g_renderPasses.size(); ++i) {
     const auto& passInfo = g_renderPasses[i];
-    if (skipEyeIndependent && passInfo.offscreen) {
-      // Stereo second eye: this offscreen (shadow/aux) pass is eye-independent and
-      // was already rendered for the first eye; its resolve target still holds that
-      // result, which the EFB passes sample. Skip to avoid re-rendering it.
+    if (skipEyeIndependent && passInfo.eyeIndependent) {
+      // Stereo second eye: this shadow/prepass is eye-independent (began before the main
+      // camera scene) and was already rendered for eye 0; its resolve target still holds
+      // that result. Skip to avoid re-rendering it. View-dependent offscreen effects
+      // (bloom/water/dash) are not flagged and still render per-eye.
       continue;
     }
     for (const auto& conv : passInfo.paletteConvs) {
