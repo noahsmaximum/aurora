@@ -146,6 +146,10 @@ struct RenderPass {
   CommandList commands;
   bool clearColor = true;
   bool clearDepth = true;
+  // Offscreen (shadow/reflection/aux) pass rendered to a scratch target, not the EFB.
+  // These are eye-independent (no per-eye projection), so the stereo path renders them
+  // only for the first eye and reuses the result for the second.
+  bool offscreen = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
 };
 static std::vector<RenderPass> g_renderPasses;
@@ -415,6 +419,7 @@ void begin_offscreen(uint32_t width, uint32_t height) {
       .clearDepthValue = gx::UseReversedZ ? 0.f : 1.f,
       .clearColor = true,
       .clearDepth = true,
+      .offscreen = true,
   };
   g_renderPasses.emplace_back(std::move(newPass));
   ++g_currentRenderPass;
@@ -758,10 +763,16 @@ static void expire_cached_bind_groups() {
   }
 }
 
-void render(wgpu::CommandEncoder& cmd, bool clearPasses) {
+void render(wgpu::CommandEncoder& cmd, bool clearPasses, bool skipEyeIndependent) {
   ZoneScoped;
   for (u32 i = 0; i < g_renderPasses.size(); ++i) {
     const auto& passInfo = g_renderPasses[i];
+    if (skipEyeIndependent && passInfo.offscreen) {
+      // Stereo second eye: this offscreen (shadow/aux) pass is eye-independent and
+      // was already rendered for the first eye; its resolve target still holds that
+      // result, which the EFB passes sample. Skip to avoid re-rendering it.
+      continue;
+    }
     for (const auto& conv : passInfo.paletteConvs) {
       tex_palette_conv::run(cmd, conv);
     }

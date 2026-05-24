@@ -230,7 +230,7 @@ void shutdown();
 bool begin_frame();
 void end_frame(const wgpu::CommandEncoder& cmd);
 uint32_t current_frame() noexcept;
-void render(wgpu::CommandEncoder& cmd, bool clearPasses = true);
+void render(wgpu::CommandEncoder& cmd, bool clearPasses = true, bool skipEyeIndependent = false);
 void render_pass(const wgpu::RenderPassEncoder& pass, uint32_t idx);
 void after_submit() noexcept;
 void map_staging_buffer();

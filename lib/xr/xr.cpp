@@ -62,8 +62,15 @@ struct XrState {
   bool sessionRunning = false;
   bool firstFrameLogged = false;
   // Native D3D12 command infra for the RT -> XR-image copy (runs on Dawn's shared queue).
-  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> copyAlloc;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> copyList;
+  // Ring-buffered across frames-in-flight so the copy never has to block the CPU: we only
+  // wait on a slot's fence before REUSING it (kCopyRing frames later, already complete),
+  // which restores CPU/GPU overlap. The OpenXR runtime GPU-syncs the released images on the
+  // shared queue, and single-queue ordering keeps ownRT writes/reads serialized.
+  static constexpr uint32_t kCopyRing = 3;
+  std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, kCopyRing> copyAlloc;
+  std::array<Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>, kCopyRing> copyList;
+  std::array<uint64_t, kCopyRing> copyFenceValueAt{};
+  uint32_t copyRing = 0;
   Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
   uint64_t copyFenceValue = 0;
   HANDLE copyFenceEvent = nullptr;
@@ -313,49 +320,63 @@ bool build_eye_xforms() {
   return true;
 }
 
-// Acquire the eye's XR image, native-copy our RT into it on the shared queue, release.
-bool copy_eye(uint32_t eye) {
-  auto& sc = g.eyes[eye];
-  uint32_t imgIdx = 0;
-  XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-  if (!xr_check(xrAcquireSwapchainImage(sc.handle, &acq, &imgIdx), "xrAcquireSwapchainImage")) {
-    return false;
-  }
-  XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-  waitInfo.timeout = XR_INFINITE_DURATION;
-  if (!xr_check(xrWaitSwapchainImage(sc.handle, &waitInfo), "xrWaitSwapchainImage")) {
-    return false;
+// Acquire both eyes' XR images, native-copy our RTs into them on the shared queue in one
+// command list, and release. Non-blocking: we only wait on the ring slot being reused
+// (kCopyRing frames old, already complete), so the CPU is free to run ahead while the GPU
+// works -> restores the pipelining the per-frame fence stall used to kill.
+bool copy_eyes() {
+  uint32_t imgIdx[2] = {0, 0};
+  for (uint32_t eye = 0; eye < 2; ++eye) {
+    XrSwapchainImageAcquireInfo acq{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (!xr_check(xrAcquireSwapchainImage(g.eyes[eye].handle, &acq, &imgIdx[eye]), "xrAcquireSwapchainImage")) {
+      return false;
+    }
+    XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+    waitInfo.timeout = XR_INFINITE_DURATION;
+    if (!xr_check(xrWaitSwapchainImage(g.eyes[eye].handle, &waitInfo), "xrWaitSwapchainImage")) {
+      return false;
+    }
   }
 
-  ID3D12Resource* dst = sc.xrImages[imgIdx];
-  g.copyAlloc->Reset();
-  g.copyList->Reset(g.copyAlloc.Get(), nullptr);
-  D3D12_RESOURCE_BARRIER toCopy{};
-  toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-  toCopy.Transition.pResource = dst;
-  toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-  toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-  toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-  g.copyList->ResourceBarrier(1, &toCopy);
-  g.copyList->CopyResource(dst, sc.ownRT.Get());
-  D3D12_RESOURCE_BARRIER toRt = toCopy;
-  toRt.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-  toRt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-  g.copyList->ResourceBarrier(1, &toRt);
-  g.copyList->Close();
-  ID3D12CommandList* lists[] = {g.copyList.Get()};
-  g.d3d12Queue->ExecuteCommandLists(1, lists);
-
-  // Wait for the copy so we can safely reuse the single allocator/list next eye/frame.
-  const uint64_t fenceVal = ++g.copyFenceValue;
-  g.d3d12Queue->Signal(g.copyFence.Get(), fenceVal);
-  if (g.copyFence->GetCompletedValue() < fenceVal) {
-    g.copyFence->SetEventOnCompletion(fenceVal, g.copyFenceEvent);
+  const uint32_t slot = g.copyRing;
+  g.copyRing = (slot + 1) % XrState::kCopyRing;
+  // Only stalls if this slot's GPU work (kCopyRing frames ago) somehow hasn't finished.
+  if (g.copyFence->GetCompletedValue() < g.copyFenceValueAt[slot]) {
+    g.copyFence->SetEventOnCompletion(g.copyFenceValueAt[slot], g.copyFenceEvent);
     WaitForSingleObject(g.copyFenceEvent, INFINITE);
   }
+  auto* alloc = g.copyAlloc[slot].Get();
+  auto* list = g.copyList[slot].Get();
+  alloc->Reset();
+  list->Reset(alloc, nullptr);
+  for (uint32_t eye = 0; eye < 2; ++eye) {
+    ID3D12Resource* dst = g.eyes[eye].xrImages[imgIdx[eye]];
+    D3D12_RESOURCE_BARRIER toCopy{};
+    toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toCopy.Transition.pResource = dst;
+    toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &toCopy);
+    list->CopyResource(dst, g.eyes[eye].ownRT.Get());
+    D3D12_RESOURCE_BARRIER toRt = toCopy;
+    toRt.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    toRt.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    list->ResourceBarrier(1, &toRt);
+  }
+  list->Close();
+  ID3D12CommandList* lists[] = {list};
+  g.d3d12Queue->ExecuteCommandLists(1, lists);
+  const uint64_t fenceVal = ++g.copyFenceValue;
+  g.d3d12Queue->Signal(g.copyFence.Get(), fenceVal);
+  g.copyFenceValueAt[slot] = fenceVal;
 
-  XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-  return xr_check(xrReleaseSwapchainImage(sc.handle, &rel), "xrReleaseSwapchainImage");
+  bool ok = true;
+  for (uint32_t eye = 0; eye < 2; ++eye) {
+    XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+    ok = xr_check(xrReleaseSwapchainImage(g.eyes[eye].handle, &rel), "xrReleaseSwapchainImage") && ok;
+  }
+  return ok;
 }
 } // namespace
 
@@ -544,15 +565,22 @@ bool initialize() noexcept {
   }
 
   // 10. Native D3D12 command infra for the RT -> XR-image copy (runs on Dawn's shared queue).
-  if (FAILED(g.d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g.copyAlloc))) ||
-      FAILED(g.d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.copyAlloc.Get(), nullptr,
-                                              IID_PPV_ARGS(&g.copyList))) ||
-      FAILED(g.d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.copyFence)))) {
+  //     Ring-buffered (kCopyRing deep) so the per-frame copy never blocks the CPU.
+  bool copyInfraOk = SUCCEEDED(g.d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.copyFence)));
+  for (uint32_t i = 0; i < XrState::kCopyRing && copyInfraOk; ++i) {
+    copyInfraOk = SUCCEEDED(g.d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                                  IID_PPV_ARGS(&g.copyAlloc[i]))) &&
+                  SUCCEEDED(g.d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.copyAlloc[i].Get(),
+                                                             nullptr, IID_PPV_ARGS(&g.copyList[i])));
+    if (copyInfraOk) {
+      g.copyList[i]->Close();
+    }
+  }
+  if (!copyInfraOk) {
     Log.error("OpenXR: failed to create D3D12 copy command infrastructure");
     shutdown();
     return false;
   }
-  g.copyList->Close();
   g.copyFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
   g.active = true;
@@ -565,8 +593,12 @@ void shutdown() noexcept {
     xrEndSession(g.session);
     g.sessionRunning = false;
   }
-  g.copyList.Reset();
-  g.copyAlloc.Reset();
+  for (auto& list : g.copyList) {
+    list.Reset();
+  }
+  for (auto& alloc : g.copyAlloc) {
+    alloc.Reset();
+  }
   g.copyFence.Reset();
   if (g.copyFenceEvent != nullptr) {
     CloseHandle(g.copyFenceEvent);
@@ -681,7 +713,12 @@ void render_frame(wgpu::CommandEncoder& enc) noexcept {
   g.accessOpen = true;
   for (uint32_t eye = 0; eye < 2; ++eye) {
     g.activeEye = static_cast<int>(eye);
-    gfx::render(enc, /*clearPasses=*/eye == 1); // keep passes for eye 0, clear after eye 1
+    // Render the full pass list for BOTH eyes. We can't skip offscreen passes for the
+    // second eye: many (bloom, glow, the Epona dash effect, water, etc.) are
+    // view-dependent — they read that eye's framebuffer or render from the camera, so
+    // reusing eye 0's buffers makes them stale / off-center / one-eye-only. Only shadow
+    // maps are truly eye-independent, and we can't cheaply tell them apart, so render all.
+    gfx::render(enc, /*clearPasses=*/eye == 1);
     record_present_to_eye(enc, eye);
   }
   g.activeEye = -1;
@@ -710,9 +747,8 @@ void end_frame() noexcept {
       dawn_end_access(sc.ownRTMem, sc.ownRTTex.Get());
     }
     g.accessOpen = false;
-    bool copied = true;
+    rendered = copy_eyes();
     for (uint32_t eye = 0; eye < 2; ++eye) {
-      copied = copy_eye(eye) && copied;
       projViews[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
       projViews[eye].pose = g.views[eye].pose;
       projViews[eye].fov = g.views[eye].fov;
@@ -722,7 +758,6 @@ void end_frame() noexcept {
                                                   static_cast<int32_t>(g.eyes[eye].height)};
       projViews[eye].subImage.imageArrayIndex = 0;
     }
-    rendered = copied;
   }
 
   XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
