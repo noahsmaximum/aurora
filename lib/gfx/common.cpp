@@ -758,7 +758,7 @@ static void expire_cached_bind_groups() {
   }
 }
 
-void render(wgpu::CommandEncoder& cmd) {
+void render(wgpu::CommandEncoder& cmd, bool clearPasses) {
   ZoneScoped;
   for (u32 i = 0; i < g_renderPasses.size(); ++i) {
     const auto& passInfo = g_renderPasses[i];
@@ -805,7 +805,7 @@ void render(wgpu::CommandEncoder& cmd) {
     render_pass(pass, i);
     pass.End();
 
-    if (i == g_renderPasses.size() - 1) {
+    if (i == g_renderPasses.size() - 1 && clearPasses) {
       depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView, passInfo.targetSize, passInfo.msaaSamples);
     }
 
@@ -849,6 +849,10 @@ void render(wgpu::CommandEncoder& cmd) {
         cmd.CopyTextureToTexture(&src, &dst, &size);
       }
     }
+  }
+  if (!clearPasses) {
+    // Stereo render-twice: keep the recorded pass list so the second eye can replay it.
+    return;
   }
   g_renderPasses.clear();
   expire_cached_bind_groups();

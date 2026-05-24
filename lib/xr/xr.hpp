@@ -2,6 +2,9 @@
 
 #ifdef AURORA_ENABLE_OPENXR
 
+#include <aurora/math.hpp>
+#include <webgpu/webgpu_cpp.h>
+
 namespace aurora::xr {
 
 // True if OpenXR output is requested for this run (env AURORA_OPENXR=1).
@@ -13,11 +16,42 @@ bool is_enabled() noexcept;
 // case. Does NOT need the graphics device yet.
 bool initialize() noexcept;
 
-// Run one OpenXR frame: poll session events, wait/begin frame, render + submit both eyes.
-// No-op when XR is disabled or the session isn't running. Call once per host frame.
-void submit_frame() noexcept;
+// --- Frame lifecycle (call once per host frame, in order) ---
+// Start of frame (before the game issues GX draws): poll session events,
+// xrWaitFrame/xrBeginFrame, and locate the per-eye views so the eye
+// view/projection transforms are ready while uniforms are baked.
+void begin_frame() noexcept;
+
+// True when we are inside a begun XR frame that should render this tick.
+bool frame_should_render() noexcept;
+
+// True when stereo render-twice is enabled AND the per-eye views were located
+// this frame. When false (but the session is running) the mono fallback path
+// (blit_mono) is used instead.
+bool stereo_active() noexcept;
+
+// Stereo render-twice path: render the retained gfx pass list once per eye into
+// each eye's shared RT, on the supplied (already buffer-uploaded) encoder.
+void render_frame(wgpu::CommandEncoder& enc) noexcept;
+
+// Mono fallback: copy the finished present_source into both eye RTs.
+void blit_mono(const wgpu::CommandEncoder& enc) noexcept;
+
+// End of frame (after the main encoder is submitted): native-copy each eye RT
+// into its XR swapchain image and xrEndFrame.
+void end_frame() noexcept;
 
 void shutdown() noexcept;
+
+// --- Per-eye uniform support (consumed by the GX layer) ---
+// Which eye is currently being rendered: -1 = mono/center, 0/1 = eye.
+int active_eye() noexcept;
+void set_active_eye(int eye) noexcept;
+
+// Build the per-eye projection override from the game's current perspective
+// projection (reuses the game's Z mapping; replaces X/Y with the headset's
+// off-axis frustum and composes the eye view offset). Only valid 0..1.
+Mat4x4<float> eye_proj(int eye, const Mat4x4<float>& gameProj) noexcept;
 
 } // namespace aurora::xr
 

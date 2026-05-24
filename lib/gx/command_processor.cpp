@@ -1635,11 +1635,14 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
   } else if (prim == GX_POINTS) {
     instanceCount = vtxCount;
   }
+  uint32_t eyeUniformOffset[2];
+  const gfx::Range uniformRange = build_uniform(info, vertRange.offset, ranges, eyeUniformOffset);
   gfx::push_draw_command(DrawData{
       .pipeline = pipeline,
       .vertRange = vertRange,
       .idxRange = idxRange,
-      .uniformRange = build_uniform(info, vertRange.offset, ranges),
+      .uniformRange = uniformRange,
+      .eyeUniformOffset = {eyeUniformOffset[0], eyeUniformOffset[1]},
       .vtxCount = vtxCount,
       .indexCount = numIndices,
       .instanceCount = instanceCount,

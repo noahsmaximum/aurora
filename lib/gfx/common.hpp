@@ -171,7 +171,10 @@ private:
 
 namespace aurora::gfx {
 inline constexpr bool UseTextureBuffer = false;
-inline constexpr uint64_t UniformBufferSize = 25165824;  // 24mb
+// 96mb (3x the 24mb mono budget): OpenXR render-twice bakes up to two extra per-eye
+// copies of each main-scene perspective draw's uniform. The staging ByteBuffer is
+// non-owning and abort()s on overflow, so this must cover the worst case.
+inline constexpr uint64_t UniformBufferSize = 100663296; // 96mb
 inline constexpr uint64_t VertexBufferSize = 3145728;    // 3mb
 inline constexpr uint64_t IndexBufferSize = 1048576;     // 1mb
 inline constexpr uint64_t StorageBufferSize = 8388608;   // 8mb
@@ -227,7 +230,7 @@ void shutdown();
 bool begin_frame();
 void end_frame(const wgpu::CommandEncoder& cmd);
 uint32_t current_frame() noexcept;
-void render(wgpu::CommandEncoder& cmd);
+void render(wgpu::CommandEncoder& cmd, bool clearPasses = true);
 void render_pass(const wgpu::RenderPassEncoder& pass, uint32_t idx);
 void after_submit() noexcept;
 void map_staging_buffer();

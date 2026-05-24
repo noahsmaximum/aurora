@@ -5,6 +5,10 @@
 #include "shader_info.hpp"
 #include "tracy/Tracy.hpp"
 
+#ifdef AURORA_ENABLE_OPENXR
+#include "../xr/xr.hpp"
+#endif
+
 namespace aurora::gx {
 static Module Log("aurora::gx");
 
@@ -19,7 +23,14 @@ void render(const DrawData& data, const wgpu::RenderPassEncoder& pass) {
     return;
   }
 
-  const std::array offsets{data.uniformRange.offset};
+  uint32_t uniformOffset = data.uniformRange.offset;
+#ifdef AURORA_ENABLE_OPENXR
+  const int eye = aurora::xr::active_eye();
+  if (eye >= 0) {
+    uniformOffset = data.eyeUniformOffset[eye];
+  }
+#endif
+  const std::array offsets{uniformOffset};
   pass.SetBindGroup(1, gfx::g_uniformBindGroup, offsets.size(), offsets.data());
   if (data.bindGroups.textureBindGroup) {
     pass.SetBindGroup(2, gfx::find_bind_group(data.bindGroups.textureBindGroup));

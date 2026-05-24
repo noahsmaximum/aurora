@@ -9,6 +9,9 @@ struct DrawData {
   gfx::Range vertRange;
   gfx::Range idxRange;
   gfx::Range uniformRange;
+  // Per-eye uniform dynamic offsets for OpenXR stereo (render-twice). When stereo
+  // isn't active these alias uniformRange.offset and are unused (active_eye == -1).
+  uint32_t eyeUniformOffset[2];
   uint32_t vtxCount;
   uint32_t indexCount;
   uint32_t instanceCount;

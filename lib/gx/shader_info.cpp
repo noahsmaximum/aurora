@@ -1,8 +1,13 @@
 #include "shader_info.hpp"
 
 #include <cmath>
+#include <cstring>
 
 #include <tracy/Tracy.hpp>
+
+#ifdef AURORA_ENABLE_OPENXR
+#include "../xr/xr.hpp"
+#endif
 
 namespace aurora::gx {
 // TODO: remove, just for testing
@@ -352,7 +357,8 @@ static u32 line_texcoord_mask() noexcept {
   return mask;
 }
 
-gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRanges& ranges) noexcept {
+gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRanges& ranges,
+                         uint32_t eyeUniformOffset[2]) noexcept {
   ZoneScoped;
 
   auto [buf, range] = gfx::map_uniform(info.uniformSize);
@@ -379,6 +385,7 @@ gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRa
       buf.append<u32>(line_texcoord_mask());
     }
   }
+  const uint32_t projByteOffset = static_cast<uint32_t>(buf.size()); // for per-eye proj override
   buf.append(g_gxState.proj);
 
   for (int i = 0; i < MaxPnMtx; i++) {
@@ -459,6 +466,25 @@ gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRa
     buf.append(texture_size_bias(tex));
   }
   g_gxState.stateDirty = false;
+
+  // Default: per-eye uniforms alias the mono uniform (unused unless stereo renders).
+  eyeUniformOffset[0] = range.offset;
+  eyeUniformOffset[1] = range.offset;
+#ifdef AURORA_ENABLE_OPENXR
+  // OpenXR render-twice: bake a per-eye copy of this uniform with the projection
+  // replaced by the eye's off-axis frustum + view offset. Only the main perspective
+  // scene gets the eye camera; orthographic (HUD/2D) and offscreen (shadow/aux,
+  // light-relative) passes keep the game's projection so they match in both eyes.
+  if (xr::stereo_active() && g_gxState.projType == GX_PERSPECTIVE && !gfx::is_offscreen()) {
+    for (int eye = 0; eye < 2; ++eye) {
+      auto [eyeBuf, eyeRange] = gfx::map_uniform(info.uniformSize);
+      std::memcpy(eyeBuf.data(), buf.data(), range.size);
+      const Mat4x4<float> projEye = xr::eye_proj(eye, g_gxState.proj);
+      std::memcpy(eyeBuf.data() + projByteOffset, &projEye, sizeof(projEye));
+      eyeUniformOffset[eye] = eyeRange.offset;
+    }
+  }
+#endif
   return range;
 }
 } // namespace aurora::gx

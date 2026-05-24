@@ -256,6 +256,11 @@ bool begin_frame() noexcept {
     g_currentView = {};
     return false;
   }
+#ifdef AURORA_ENABLE_OPENXR
+  // Begin the XR frame before the game issues GX draws so the per-eye view/proj
+  // transforms are ready while uniforms are baked.
+  xr::begin_frame();
+#endif
 #endif
   return true;
 }
@@ -269,7 +274,19 @@ void end_frame() noexcept {
   };
   auto encoder = g_device.CreateCommandEncoder(&encoderDescriptor);
   gfx::end_frame(encoder);
+#ifdef AURORA_ENABLE_OPENXR
+  if (xr::frame_should_render() && xr::stereo_active()) {
+    // Render the recorded pass list once per eye into the eye RTs (render-twice).
+    xr::render_frame(encoder);
+  } else {
+    gfx::render(encoder);
+    if (xr::frame_should_render()) {
+      xr::blit_mono(encoder); // session running but stereo disabled/unavailable -> mono in both eyes
+    }
+  }
+#else
   gfx::render(encoder);
+#endif
   {
     window::SurfaceLock surfaceLock;
     if (window::is_presentable() && g_surface && g_currentView) {
@@ -349,7 +366,9 @@ void end_frame() noexcept {
   }
 
 #ifdef AURORA_ENABLE_OPENXR
-  xr::submit_frame();
+  // Native-copy each eye RT into its XR swapchain image and xrEndFrame. Must run after
+  // the main encoder above is submitted (the eye RTs are written on that encoder).
+  xr::end_frame();
 #endif
 
   TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);

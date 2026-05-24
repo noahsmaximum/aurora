@@ -2,11 +2,14 @@
 #include "xr.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <vector>
+
+#include "../gfx/common.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -64,6 +67,23 @@ struct XrState {
   Microsoft::WRL::ComPtr<ID3D12Fence> copyFence;
   uint64_t copyFenceValue = 0;
   HANDLE copyFenceEvent = nullptr;
+
+  // --- Stereo / 6DOF (render-twice) ---
+  bool tunablesRead = false;
+  bool stereoEnabled = false;     // AURORA_VR_STEREO=1 -> render the scene per-eye
+  float gameUnitsPerMeter = 100.f; // AURORA_VR_SCALE (TP world scale is unknown; tune in headset)
+  float ipdScale = 1.f;           // AURORA_VR_IPD_SCALE -> scales only the inter-eye separation
+  // Per-frame XR state (between begin_frame and end_frame).
+  bool frameBegun = false;        // xrBeginFrame issued; must be matched by xrEndFrame
+  bool shouldRender = false;      // frameState.shouldRender
+  bool accessOpen = false;        // dawn shared access begun on the eye RTs this frame
+  XrTime predictedDisplayTime = 0;
+  std::array<XrView, 2> views{};  // located this frame (pose + fov)
+  bool stereoReady = false;       // stereoEnabled && views located with valid fov this frame
+  int activeEye = -1;             // -1 = mono/center, 0/1 = eye currently being rendered
+  // Per-eye transforms computed at begin_frame when stereoReady.
+  std::array<Mat4x4<float>, 2> eyeView{}; // game view-space -> physical eye-space (E)
+  std::array<float, 2> fovSx{}, fovOx{}, fovSy{}, fovOy{}; // off-axis frustum X/Y terms
 };
 XrState g;
 
@@ -207,37 +227,90 @@ void poll_events() {
   }
 }
 
-// Dawn copies the current game frame (present_source) into each eye's own shared RT,
-// reusing Aurora's fullscreen-triangle copy pipeline. Mono: same source into both eyes.
-void render_eyes() {
+// Record a fullscreen copy of the current present_source into one eye's shared RT
+// on the supplied encoder (shared access must already be open). present_source must
+// hold the desired image (mono frame, or the just-rendered eye frame) at call time.
+void record_present_to_eye(const wgpu::CommandEncoder& enc, uint32_t eye) {
+  auto& sc = g.eyes[eye];
   const webgpu::TextureWithSampler& src = webgpu::present_source();
   const wgpu::BindGroup bindGroup = webgpu::create_copy_bind_group(src);
-  for (auto& sc : g.eyes) {
-    dawn_begin_access(sc.ownRTMem, sc.ownRTTex.Get());
+  wgpu::RenderPassColorAttachment att{};
+  att.view = sc.ownRTView;
+  att.loadOp = wgpu::LoadOp::Clear;
+  att.storeOp = wgpu::StoreOp::Store;
+  att.clearValue = wgpu::Color{0.0, 0.0, 0.0, 1.0};
+  wgpu::RenderPassDescriptor rp{};
+  rp.colorAttachmentCount = 1;
+  rp.colorAttachments = &att;
+  wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
+  pass.SetPipeline(webgpu::g_CopyPipeline);
+  pass.SetBindGroup(0, bindGroup, 0, nullptr);
+  pass.SetViewport(0.f, 0.f, static_cast<float>(sc.width), static_cast<float>(sc.height), 0.f, 1.f);
+  pass.Draw(3);
+  pass.End();
+}
+
+// Quaternion (XrQuaternionf, Hamilton, normalized) -> 3x3 rotation, row-major,
+// acting on a column vector (v_rotated = R * v). r[row][col].
+void quat_to_rotation(const XrQuaternionf& q, float r[3][3]) {
+  const float x = q.x, y = q.y, z = q.z, w = q.w;
+  r[0][0] = 1.f - 2.f * (y * y + z * z);
+  r[0][1] = 2.f * (x * y - z * w);
+  r[0][2] = 2.f * (x * z + y * w);
+  r[1][0] = 2.f * (x * y + z * w);
+  r[1][1] = 1.f - 2.f * (x * x + z * z);
+  r[1][2] = 2.f * (y * z - x * w);
+  r[2][0] = 2.f * (x * z - y * w);
+  r[2][1] = 2.f * (y * z + x * w);
+  r[2][2] = 1.f - 2.f * (x * x + y * y);
+}
+
+// From the per-eye located views, compute E (game view-space -> physical eye-space)
+// and the off-axis frustum X/Y terms. Returns false if the fov is degenerate.
+bool build_eye_xforms() {
+  // Head centre (metres) so AURORA_VR_IPD_SCALE only rescales eye separation.
+  const auto& p0 = g.views[0].pose.position;
+  const auto& p1 = g.views[1].pose.position;
+  const float cx = (p0.x + p1.x) * 0.5f;
+  const float cy = (p0.y + p1.y) * 0.5f;
+  const float cz = (p0.z + p1.z) * 0.5f;
+
+  for (int eye = 0; eye < 2; ++eye) {
+    const auto& fov = g.views[eye].fov;
+    const float l = std::tan(fov.angleLeft);
+    const float r = std::tan(fov.angleRight);
+    const float u = std::tan(fov.angleUp);
+    const float d = std::tan(fov.angleDown);
+    const float w = r - l;
+    const float h = u - d;
+    if (std::abs(w) < 1e-6f || std::abs(h) < 1e-6f) {
+      return false;
+    }
+    g.fovSx[eye] = 2.f / w;
+    g.fovOx[eye] = (r + l) / w;
+    g.fovSy[eye] = 2.f / h;
+    g.fovOy[eye] = (u + d) / h;
+
+    // Eye position in game units: scale the whole head, but scale the deviation
+    // from the head centre (the half-IPD) additionally by ipdScale.
+    const auto& pos = g.views[eye].pose.position;
+    const float ax = (cx + (pos.x - cx) * g.ipdScale) * g.gameUnitsPerMeter;
+    const float ay = (cy + (pos.y - cy) * g.ipdScale) * g.gameUnitsPerMeter;
+    const float az = (cz + (pos.z - cz) * g.ipdScale) * g.gameUnitsPerMeter;
+
+    float R[3][3];
+    quat_to_rotation(g.views[eye].pose.orientation, R);
+    // E = inverse(T(a) * R) = R^T then translate by -R^T * a.  Rt[i][j] = R[j][i].
+    const float t0 = -(R[0][0] * ax + R[1][0] * ay + R[2][0] * az);
+    const float t1 = -(R[0][1] * ax + R[1][1] * ay + R[2][1] * az);
+    const float t2 = -(R[0][2] * ax + R[1][2] * ay + R[2][2] * az);
+    Mat4x4<float>& E = g.eyeView[eye];
+    E.m0 = Vec4<float>{R[0][0], R[1][0], R[2][0], t0};
+    E.m1 = Vec4<float>{R[0][1], R[1][1], R[2][1], t1};
+    E.m2 = Vec4<float>{R[0][2], R[1][2], R[2][2], t2};
+    E.m3 = Vec4<float>{0.f, 0.f, 0.f, 1.f};
   }
-  wgpu::CommandEncoderDescriptor encDesc{};
-  wgpu::CommandEncoder encoder = webgpu::g_device.CreateCommandEncoder(&encDesc);
-  for (auto& sc : g.eyes) {
-    wgpu::RenderPassColorAttachment att{};
-    att.view = sc.ownRTView;
-    att.loadOp = wgpu::LoadOp::Clear;
-    att.storeOp = wgpu::StoreOp::Store;
-    att.clearValue = wgpu::Color{0.0, 0.0, 0.0, 1.0};
-    wgpu::RenderPassDescriptor rp{};
-    rp.colorAttachmentCount = 1;
-    rp.colorAttachments = &att;
-    wgpu::RenderPassEncoder pass = encoder.BeginRenderPass(&rp);
-    pass.SetPipeline(webgpu::g_CopyPipeline);
-    pass.SetBindGroup(0, bindGroup, 0, nullptr);
-    pass.SetViewport(0.f, 0.f, static_cast<float>(sc.width), static_cast<float>(sc.height), 0.f, 1.f);
-    pass.Draw(3);
-    pass.End();
-  }
-  wgpu::CommandBuffer cb = encoder.Finish();
-  webgpu::g_queue.Submit(1, &cb);
-  for (auto& sc : g.eyes) {
-    dawn_end_access(sc.ownRTMem, sc.ownRTTex.Get());
-  }
+  return true;
 }
 
 // Acquire the eye's XR image, native-copy our RT into it on the shared queue, release.
@@ -293,6 +366,26 @@ bool is_enabled() noexcept {
     return v != nullptr && v[0] == '1';
   }();
   return enabled;
+}
+
+int active_eye() noexcept { return g.activeEye; }
+void set_active_eye(int eye) noexcept { g.activeEye = eye; }
+bool stereo_active() noexcept { return g.stereoReady; }
+bool frame_should_render() noexcept { return g.frameBegun && g.shouldRender; }
+
+Mat4x4<float> eye_proj(int eye, const Mat4x4<float>& gameProj) noexcept {
+  // Reuse the game's view->clip Z mapping (row m2) so depth matches the mono path;
+  // replace X/Y with the headset's off-axis frustum, then compose the eye view (E).
+  const float p4 = gameProj.m2[2];
+  const float p5 = gameProj.m2[3];
+  Mat4x4<float> P{};
+  P.m0 = Vec4<float>{g.fovSx[eye], 0.f, g.fovOx[eye], 0.f};
+  P.m1 = Vec4<float>{0.f, g.fovSy[eye], g.fovOy[eye], 0.f};
+  P.m2 = Vec4<float>{0.f, 0.f, p4, p5};
+  P.m3 = Vec4<float>{0.f, 0.f, -1.f, 0.f};
+  // Stored matrix S maps v |-> S*v; aurora operator*(a,b) yields math b*a, so
+  // (E * P) maps v |-> P*E*v == apply eye view then projection. clip = vec4(mv,1) * proj.
+  return g.eyeView[eye] * P;
 }
 
 bool initialize() noexcept {
@@ -511,10 +604,35 @@ void shutdown() noexcept {
   g.active = false;
 }
 
-void submit_frame() noexcept {
+void begin_frame() noexcept {
+  g.frameBegun = false;
+  g.shouldRender = false;
+  g.stereoReady = false;
+  g.activeEye = -1;
   if (!g.active) {
     return;
   }
+  if (!g.tunablesRead) {
+    g.tunablesRead = true;
+    if (const char* v = std::getenv("AURORA_VR_STEREO")) {
+      g.stereoEnabled = v[0] == '1';
+    }
+    if (const char* v = std::getenv("AURORA_VR_SCALE")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.gameUnitsPerMeter = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_IPD_SCALE")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.ipdScale = f;
+      }
+    }
+    Log.info("OpenXR stereo render-twice {} (AURORA_VR_SCALE={} units/m, AURORA_VR_IPD_SCALE={})",
+             g.stereoEnabled ? "ENABLED" : "disabled (mono copy)", g.gameUnitsPerMeter, g.ipdScale);
+  }
+
   poll_events();
   if (!g.sessionRunning) {
     return;
@@ -529,41 +647,86 @@ void submit_frame() noexcept {
   if (!xr_check(xrBeginFrame(g.session, &beginInfo), "xrBeginFrame")) {
     return;
   }
+  g.frameBegun = true;
+  g.shouldRender = frameState.shouldRender != XR_FALSE;
+  g.predictedDisplayTime = frameState.predictedDisplayTime;
+  g.accessOpen = false;
 
-  std::array<XrCompositionLayerProjectionView, 2> projViews{};
-  XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-  bool rendered = false;
-
-  if (frameState.shouldRender) {
+  if (g.shouldRender) {
     XrViewState viewState{XR_TYPE_VIEW_STATE};
-    std::array<XrView, 2> views{};
-    views[0].type = XR_TYPE_VIEW;
-    views[1].type = XR_TYPE_VIEW;
+    g.views[0] = {XR_TYPE_VIEW};
+    g.views[1] = {XR_TYPE_VIEW};
     uint32_t viewCountOut = 0;
     XrViewLocateInfo locInfo{XR_TYPE_VIEW_LOCATE_INFO};
     locInfo.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
     locInfo.displayTime = frameState.predictedDisplayTime;
     locInfo.space = g.appSpace;
-    if (xr_check(xrLocateViews(g.session, &locInfo, &viewState, 2, &viewCountOut, views.data()), "xrLocateViews")) {
-      render_eyes();
-      bool copied = true;
-      for (uint32_t eye = 0; eye < 2; ++eye) {
-        copied = copy_eye(eye) && copied;
-        projViews[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
-        projViews[eye].pose = views[eye].pose;
-        projViews[eye].fov = views[eye].fov;
-        projViews[eye].subImage.swapchain = g.eyes[eye].handle;
-        projViews[eye].subImage.imageRect.offset = {0, 0};
-        projViews[eye].subImage.imageRect.extent = {static_cast<int32_t>(g.eyes[eye].width),
-                                                    static_cast<int32_t>(g.eyes[eye].height)};
-        projViews[eye].subImage.imageArrayIndex = 0;
+    if (xr_check(xrLocateViews(g.session, &locInfo, &viewState, 2, &viewCountOut, g.views.data()), "xrLocateViews")) {
+      const bool poseValid = (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0 &&
+                             (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) != 0;
+      if (g.stereoEnabled && poseValid && build_eye_xforms()) {
+        g.stereoReady = true;
       }
-      rendered = copied;
+    } else {
+      g.shouldRender = false; // no views -> submit an empty frame at end_frame
     }
+  }
+}
+
+// Stereo: render the retained gfx pass list once per eye into each eye RT.
+void render_frame(wgpu::CommandEncoder& enc) noexcept {
+  for (auto& sc : g.eyes) {
+    dawn_begin_access(sc.ownRTMem, sc.ownRTTex.Get());
+  }
+  g.accessOpen = true;
+  for (uint32_t eye = 0; eye < 2; ++eye) {
+    g.activeEye = static_cast<int>(eye);
+    gfx::render(enc, /*clearPasses=*/eye == 1); // keep passes for eye 0, clear after eye 1
+    record_present_to_eye(enc, eye);
+  }
+  g.activeEye = -1;
+}
+
+// Mono fallback: the caller already rendered the (mono) frame into present_source.
+void blit_mono(const wgpu::CommandEncoder& enc) noexcept {
+  for (auto& sc : g.eyes) {
+    dawn_begin_access(sc.ownRTMem, sc.ownRTTex.Get());
+  }
+  g.accessOpen = true;
+  record_present_to_eye(enc, 0);
+  record_present_to_eye(enc, 1);
+}
+
+void end_frame() noexcept {
+  if (!g.active || !g.frameBegun) {
+    return;
+  }
+  std::array<XrCompositionLayerProjectionView, 2> projViews{};
+  XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+  bool rendered = false;
+
+  if (g.shouldRender && g.accessOpen) {
+    for (auto& sc : g.eyes) {
+      dawn_end_access(sc.ownRTMem, sc.ownRTTex.Get());
+    }
+    g.accessOpen = false;
+    bool copied = true;
+    for (uint32_t eye = 0; eye < 2; ++eye) {
+      copied = copy_eye(eye) && copied;
+      projViews[eye].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+      projViews[eye].pose = g.views[eye].pose;
+      projViews[eye].fov = g.views[eye].fov;
+      projViews[eye].subImage.swapchain = g.eyes[eye].handle;
+      projViews[eye].subImage.imageRect.offset = {0, 0};
+      projViews[eye].subImage.imageRect.extent = {static_cast<int32_t>(g.eyes[eye].width),
+                                                  static_cast<int32_t>(g.eyes[eye].height)};
+      projViews[eye].subImage.imageArrayIndex = 0;
+    }
+    rendered = copied;
   }
 
   XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
-  endInfo.displayTime = frameState.predictedDisplayTime;
+  endInfo.displayTime = g.predictedDisplayTime;
   endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
   const XrCompositionLayerBaseHeader* layers[1] = {nullptr};
   if (rendered) {
@@ -575,11 +738,11 @@ void submit_frame() noexcept {
     endInfo.layers = layers;
   }
   xr_check(xrEndFrame(g.session, &endInfo), "xrEndFrame");
+  g.frameBegun = false;
 
   if (!g.firstFrameLogged) {
     g.firstFrameLogged = true;
-    Log.info("OpenXR: submitted first frame (shouldRender={}, rendered={})",
-             static_cast<bool>(frameState.shouldRender), rendered);
+    Log.info("OpenXR: submitted first frame (stereo={}, rendered={})", g.stereoReady, rendered);
   }
 }
 
