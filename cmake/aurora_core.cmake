@@ -77,3 +77,31 @@ if (AURORA_ENABLE_GX)
         target_compile_definitions(aurora_core PRIVATE DAWN_ENABLE_BACKEND_NULL)
     endif ()
 endif ()
+
+# OpenXR stereo output (Windows/D3D12 only for now)
+if (AURORA_ENABLE_OPENXR AND WIN32 AND AURORA_ENABLE_GX)
+    include(FetchContent)
+    # Build the loader as a static lib (no extra DLL to ship); runtime is still
+    # discovered dynamically via the registry (e.g. Virtual Desktop VDXR).
+    set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+    set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(BUILD_API_LAYERS OFF CACHE BOOL "" FORCE)
+    set(BUILD_CONFORMANCE_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+            OpenXR
+            GIT_REPOSITORY https://github.com/KhronosGroup/OpenXR-SDK.git
+            GIT_TAG ${AURORA_OPENXR_VERSION}
+            GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(OpenXR)
+    # OpenXR-SDK forces the *static* loader lib to link the DYNAMIC CRT (see its
+    # src/loader/CMakeLists.txt), which mismatches Dusklight's static CRT and
+    # breaks the final link (unresolved __imp_modf/_finite/_isnan from jsoncpp).
+    # Re-assert the loader's runtime library to match the parent project.
+    if (TARGET openxr_loader)
+        set_property(TARGET openxr_loader PROPERTY MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    endif ()
+    target_compile_definitions(aurora_core PUBLIC AURORA_ENABLE_OPENXR)
+    target_sources(aurora_core PRIVATE lib/xr/xr.cpp lib/xr/xr_dawn_interop.cpp)
+    target_link_libraries(aurora_core PRIVATE OpenXR::openxr_loader)
+endif ()

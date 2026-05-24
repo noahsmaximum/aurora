@@ -804,6 +804,15 @@ bool initialize(AuroraBackend auroraBackend) {
         g_bcTexturesSupported = true;
         requiredFeatures.push_back(feature);
       }
+#ifdef AURORA_ENABLE_OPENXR
+      // Needed to import OpenXR D3D12 swapchain images (via a DXGI shared handle) as wgpu
+      // textures; see lib/xr/xr_dawn_interop.cpp. Added only if the adapter exposes them
+      // (this Dawn build supports the DXGI-shared-handle path, not raw D3D12Resource import).
+      if (static_cast<uint32_t>(feature) == 0x00050022u || // SharedTextureMemoryDXGISharedHandle
+          static_cast<uint32_t>(feature) == 0x00050029u) { // SharedFenceDXGISharedHandle
+        requiredFeatures.push_back(feature);
+      }
+#endif
     }
 #ifdef WEBGPU_DAWN
     wgpu::DawnCacheDeviceDescriptor cacheDescriptor({

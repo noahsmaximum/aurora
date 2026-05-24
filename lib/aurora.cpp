@@ -12,6 +12,10 @@
 #include "rmlui.hpp"
 #endif
 
+#ifdef AURORA_ENABLE_OPENXR
+#include "xr/xr.hpp"
+#endif
+
 #include "input.hpp"
 #include "internal.hpp"
 #include "window.hpp"
@@ -144,6 +148,10 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
 
 #ifdef AURORA_ENABLE_GX
   gfx::initialize();
+
+#ifdef AURORA_ENABLE_OPENXR
+  xr::initialize();
+#endif
 
   imgui::create_context();
 #endif
@@ -339,6 +347,10 @@ void end_frame() noexcept {
     }
     g_currentView = {};
   }
+
+#ifdef AURORA_ENABLE_OPENXR
+  xr::submit_frame();
+#endif
 
   TracyPlotConfig("aurora: lastVertSize", tracy::PlotFormatType::Memory, false, true, 0);
   TracyPlotConfig("aurora: lastUniformSize", tracy::PlotFormatType::Memory, false, true, 0);

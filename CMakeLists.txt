@@ -12,6 +12,10 @@ option(AURORA_ENABLE_DVD "Enable DVD implementation backed by nod" OFF)  # TODO:
 option(AURORA_ENABLE_CARD "Enable CARD implementation based on kabufuda" ON)
 option(AURORA_ENABLE_RMLUI "Enable HTML/CSS Based UI Library for use in end-user UI development." OFF)
 option(AURORA_CACHE_USE_ZSTD "Compress WebGPU cache entries with zstd" ON)
+option(AURORA_ENABLE_OPENXR "Enable OpenXR stereo output (Windows/D3D12)" ON)
+
+# OpenXR (if AURORA_ENABLE_OPENXR)
+set(AURORA_OPENXR_VERSION "release-1.1.60" CACHE STRING "OpenXR-SDK version tag (https://github.com/KhronosGroup/OpenXR-SDK/releases)")
 
 # Dependency versions
 set(AURORA_DAWN_VERSION "v20260523.201736" CACHE STRING "Dawn prebuilt version tag (https://github.com/encounter/dawn-build/releases)")
