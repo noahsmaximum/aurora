@@ -358,7 +358,7 @@ void handle_event(SDL_Event& event) noexcept {
 }
 
 RenderOutput render(const wgpu::CommandEncoder& encoder, const webgpu::Viewport& presentViewport,
-                    const webgpu::TextureWithSampler& presentSource) noexcept {
+                    const webgpu::TextureWithSampler& presentSource, bool transparentBackground) noexcept {
   if (g_context == nullptr) {
     return {};
   }
@@ -375,13 +375,16 @@ RenderOutput render(const wgpu::CommandEncoder& encoder, const webgpu::Viewport&
 
   auto* renderInterface = get_render_interface();
   renderInterface->SetWindowSize(g_context->GetDimensions());
+  renderInterface->SetTransparentSeed(transparentBackground);
   renderInterface->BeginFrame(encoder, s_renderTarget, presentSource);
 
   Backend::BeginFrame();
   g_context->Render();
   Backend::PresentFrame();
 
-  if (!renderInterface->EndFrame()) {
+  const bool rendered = renderInterface->EndFrame();
+  renderInterface->SetTransparentSeed(false);
+  if (!rendered) {
     // We didn't render anything
     return {};
   }

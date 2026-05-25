@@ -170,6 +170,7 @@ class WebGPURenderInterface : public Rml::RenderInterface {
   bool m_enableScissorRegion = false;
   bool m_clipMaskEnabled = false;
   bool m_frameRenderingStarted = false;
+  bool m_transparentSeed = false; // skip the opaque game-frame seed -> UI-only on transparent bg
   uint32_t m_stencilRef = 0;
 
   void CreateUniformBuffer();
@@ -240,6 +241,9 @@ public:
                   const webgpu::TextureWithSampler& seed_target);
   bool EndFrame();
   void SetWindowSize(const Rml::Vector2i& window_size) { m_windowSize = window_size; }
+  // When set, the next frame's base layer is cleared transparent instead of being seeded with
+  // the opaque game frame, so the output is UI-only (premultiplied alpha) for VR overlay use.
+  void SetTransparentSeed(bool transparent) { m_transparentSeed = transparent; }
   void SetRenderTargetFormat(wgpu::TextureFormat render_target_format) { m_renderTargetFormat = render_target_format; }
   wgpu::TextureView GetClipMaskStencilView(const wgpu::Extent3D& size);
 

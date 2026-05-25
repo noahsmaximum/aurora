@@ -48,6 +48,9 @@ extern TextureWithSampler g_frameBuffer;
 extern TextureWithSampler g_frameBufferResolved;
 extern TextureWithSampler g_depthBuffer;
 extern wgpu::RenderPipeline g_CopyPipeline;
+// Premultiplied-alpha "over" blend of a sampled texture onto the target (uses g_CopyBindGroupLayout).
+// Used to composite a UI-only overlay onto the swapchain without re-rendering it.
+extern wgpu::RenderPipeline g_OverlayBlendPipeline;
 extern wgpu::BindGroup g_CopyBindGroup;
 extern wgpu::Instance g_instance;
 extern bool g_bcTexturesSupported;

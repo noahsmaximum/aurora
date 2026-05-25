@@ -36,6 +36,9 @@ struct TextureRef {
   u32 gxFormat;
   bool hasArbitraryMips = false;
   bool isReplacement = false;
+  // Frame index in which this texture was last written as a resolve/EFB-copy target. Lets
+  // the OpenXR HUD-depth path tell scene composites (which sample these) from real HUD sprites.
+  uint32_t lastResolveFrame = UINT32_MAX;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

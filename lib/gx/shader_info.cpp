@@ -471,18 +471,48 @@ gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRa
   eyeUniformOffset[0] = range.offset;
   eyeUniformOffset[1] = range.offset;
 #ifdef AURORA_ENABLE_OPENXR
-  // OpenXR render-twice: bake a per-eye copy of this uniform with the projection
-  // replaced by the eye's off-axis frustum + view offset. Only the main perspective
-  // scene gets the eye camera; orthographic (HUD/2D) and offscreen (shadow/aux,
-  // light-relative) passes keep the game's projection so they match in both eyes.
-  if (xr::stereo_active() && g_gxState.projType == GX_PERSPECTIVE && !gfx::is_offscreen()) {
-    // This is a main camera (on-screen perspective) draw -> the scene has begun. Offscreen
-    // passes opened after this point are view-dependent (bloom/water/dash), not shadows.
-    gfx::note_main_scene_draw();
+  // OpenXR render-twice: bake a per-eye copy of this uniform with the projection replaced.
+  // Perspective (main scene) gets the eye's off-axis frustum + view offset; orthographic
+  // (HUD/2D) gets a per-eye disparity so it floats at a comfortable depth. Offscreen passes
+  // (shadow/aux, light-relative) keep the game's projection and are excluded here.
+  const bool isPerspective = g_gxState.projType == GX_PERSPECTIVE;
+  bool isOrtho = g_gxState.projType == GX_ORTHOGRAPHIC;
+  // Two kinds of orthographic draw must NOT get the HUD shrink/disparity, or they break in VR:
+  //  - Untextured solid fills: fade-to-black (J2DFader), letterbox bars, vignettes. With a HUD
+  //    shrink a full-screen black fade collapses into a small floating band instead of blacking
+  //    out the whole view.
+  //  - Full-screen scene composites (bloom/glow/atmosphere): orthographic but sample a texture
+  //    the engine rendered this frame; they must stay full-screen & locked to the scene.
+  // Leaving these on the game's projection (mono uniform) makes them cover the whole eye.
+  if (isOrtho) {
+    bool anyTexture = false;
+    bool samplesResolved = false;
+    for (size_t i = 0; i < info.sampledTextures.size(); ++i) {
+      if (!info.sampledTextures.test(i)) {
+        continue;
+      }
+      anyTexture = true;
+      const auto& tex = get_texture(static_cast<GXTexMapID>(i));
+      if (tex.ref && tex.ref->lastResolveFrame == gfx::current_frame()) {
+        samplesResolved = true;
+        break;
+      }
+    }
+    if (!anyTexture || samplesResolved) {
+      isOrtho = false;
+    }
+  }
+  if (xr::stereo_active() && (isPerspective || isOrtho) && !gfx::is_offscreen()) {
+    // A main camera (on-screen perspective) draw -> the scene has begun. Offscreen passes
+    // opened after this point are view-dependent (bloom/water/dash), not shadows.
+    if (isPerspective) {
+      gfx::note_main_scene_draw();
+    }
     for (int eye = 0; eye < 2; ++eye) {
       auto [eyeBuf, eyeRange] = gfx::map_uniform(info.uniformSize);
       std::memcpy(eyeBuf.data(), buf.data(), range.size);
-      const Mat4x4<float> projEye = xr::eye_proj(eye, g_gxState.proj);
+      const Mat4x4<float> projEye =
+          isPerspective ? xr::eye_proj(eye, g_gxState.proj) : xr::hud_proj(eye, g_gxState.proj);
       std::memcpy(eyeBuf.data() + projByteOffset, &projEye, sizeof(projEye));
       eyeUniformOffset[eye] = eyeRange.offset;
     }

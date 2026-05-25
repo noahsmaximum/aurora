@@ -986,6 +986,14 @@ void WebGPURenderInterface::EnsureFrameRenderingStarted() {
   }
 
   m_frameRenderingStarted = true;
+
+  if (m_transparentSeed) {
+    // UI-only overlay (for VR): clear the base layer transparent and skip the opaque game-frame
+    // seed blit, so the result is just the UI on a transparent (premultiplied) background.
+    BeginLayerPass(0, wgpu::LoadOp::Clear, "RmlUi transparent base layer pass", true);
+    return;
+  }
+
   const wgpu::BindGroup seedBindGroup = CreateImageBindGroup(m_frameSeedView);
 
   if (m_layers[0].multisampleView) {

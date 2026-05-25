@@ -45,8 +45,10 @@ struct EyeSwapchain {
 };
 
 struct XrState {
-  bool triedInit = false;
-  bool active = false;
+  bool instanceReady = false; // XrInstance created (one-time; survives HMD hot-plug retries)
+  bool active = false;        // full session ready (system + session + swapchains)
+  bool hmdWaitLogged = false; // throttle the "waiting for HMD" log during retry
+  int initRetryCountdown = 0; // frames until the next session-setup retry while not active
   XrInstance instance = XR_NULL_HANDLE;
   XrSystemId systemId = XR_NULL_SYSTEM_ID;
   XrGraphicsRequirementsD3D12KHR gfxRequirements{XR_TYPE_GRAPHICS_REQUIREMENTS_D3D12_KHR};
@@ -81,6 +83,11 @@ struct XrState {
   float gameUnitsPerMeter = 100.f; // AURORA_VR_SCALE (TP world scale is unknown; tune in headset)
   float ipdScale = 1.f;           // AURORA_VR_IPD_SCALE -> scales only the inter-eye separation
   bool skipShadows = true;        // AURORA_VR_SKIP_SHADOWS -> skip eye-independent shadow/prepass for eye 1
+  float hudDisparity = 0.025f;    // AURORA_VR_HUD_DISPARITY -> per-eye NDC x shift (HUD depth)
+  float hudScale = 1.f;           // AURORA_VR_HUD_SCALE -> uniform shrink of the 2D/HUD layer
+  float hudOffsetY = 0.f;         // AURORA_VR_HUD_OFFSET_Y -> NDC vertical shift of the HUD (+ = up)
+  float uiScale = 0.6f;           // AURORA_VR_UI_SCALE -> shrink the Dusklight UI overlay panel
+  float uiDisparity = 0.04f;      // AURORA_VR_UI_DISPARITY -> per-eye NDC x shift (UI panel depth)
   // Per-frame XR state (between begin_frame and end_frame).
   bool frameBegun = false;        // xrBeginFrame issued; must be matched by xrEndFrame
   bool shouldRender = false;      // frameState.shouldRender
@@ -410,13 +417,26 @@ Mat4x4<float> eye_proj(int eye, const Mat4x4<float>& gameProj) noexcept {
   return g.eyeView[eye] * P;
 }
 
-bool initialize() noexcept {
-  if (g.triedInit) {
-    return g.active;
-  }
-  g.triedInit = true;
-  if (!is_enabled()) {
-    return false;
+Mat4x4<float> hud_proj(int eye, const Mat4x4<float>& gameOrtho) noexcept {
+  // clip = vec4(v,1) * proj, with clip[j] = dot(v, proj.m_j). For the 2D/HUD ortho layer:
+  // scale X/Y by hudScale (shrink toward centre) and add a per-eye horizontal disparity to
+  // the X row's w-term (clip.x += +/-d, since ortho clip.w == 1) so the flat layer fuses at
+  // a comfortable depth instead of sitting on the near plane.
+  const float s = g.hudScale;
+  const float d = (eye == 0 ? 1.f : -1.f) * g.hudDisparity; // eye 0 = left -> converge in front
+  const float oy = g.hudOffsetY;                            // NDC vertical shift (+ = up)
+  Mat4x4<float> P = gameOrtho;
+  P.m0 = Vec4<float>{gameOrtho.m0[0] * s, gameOrtho.m0[1] * s, gameOrtho.m0[2] * s, gameOrtho.m0[3] * s + d};
+  P.m1 = Vec4<float>{gameOrtho.m1[0] * s, gameOrtho.m1[1] * s, gameOrtho.m1[2] * s, gameOrtho.m1[3] * s + oy};
+  return P; // m2 (z), m3 (w) unchanged
+}
+
+namespace {
+// Create the XrInstance (steps 1-2). One-time: the instance survives HMD hot-plug retries,
+// so we only do this once and keep it alive even when no headset is connected yet.
+bool ensure_instance() {
+  if (g.instanceReady) {
+    return true;
   }
 
   // 1. Require the D3D12 graphics-binding extension.
@@ -459,141 +479,17 @@ bool initialize() noexcept {
              XR_VERSION_MAJOR(props.runtimeVersion), XR_VERSION_MINOR(props.runtimeVersion),
              XR_VERSION_PATCH(props.runtimeVersion));
   }
-
-  // 3. Acquire the HMD system.
-  XrSystemGetInfo sysInfo{XR_TYPE_SYSTEM_GET_INFO};
-  sysInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
-  if (!xr_check(xrGetSystem(g.instance, &sysInfo, &g.systemId), "xrGetSystem")) {
-    shutdown();
-    return false;
-  }
-  XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
-  if (XR_SUCCEEDED(xrGetSystemProperties(g.instance, g.systemId, &sysProps))) {
-    Log.info("OpenXR system: {} (max swapchain {}x{}, {} views)", sysProps.systemName,
-             sysProps.graphicsProperties.maxSwapchainImageWidth,
-             sysProps.graphicsProperties.maxSwapchainImageHeight,
-             sysProps.graphicsProperties.maxLayerCount);
-  }
-
-  // 4. Query D3D12 graphics requirements: the adapter LUID Dawn must match, plus
-  //    the minimum feature level.
-  if (!xr_check(xrGetInstanceProcAddr(g.instance, "xrGetD3D12GraphicsRequirementsKHR",
-                                      reinterpret_cast<PFN_xrVoidFunction*>(&g.pfnGetD3D12Requirements)),
-                "xrGetInstanceProcAddr(xrGetD3D12GraphicsRequirementsKHR)")) {
-    shutdown();
-    return false;
-  }
-  if (!xr_check(g.pfnGetD3D12Requirements(g.instance, g.systemId, &g.gfxRequirements),
-                "xrGetD3D12GraphicsRequirementsKHR")) {
-    shutdown();
-    return false;
-  }
-  Log.info("OpenXR D3D12 requirement: adapter LUID {:#010x}:{:#010x}, min feature level {:#x}",
-           static_cast<uint32_t>(g.gfxRequirements.adapterLuid.HighPart),
-           static_cast<uint32_t>(g.gfxRequirements.adapterLuid.LowPart),
-           static_cast<uint32_t>(g.gfxRequirements.minFeatureLevel));
-
-  // 5. Share Dawn's native D3D12 device + queue with OpenXR.
-  if (!webgpu::g_device) {
-    Log.error("OpenXR: Dawn device unavailable");
-    shutdown();
-    return false;
-  }
-  g.d3d12Device = dawn::native::d3d12::GetD3D12Device(webgpu::g_device.Get());
-  g.d3d12Queue = dawn::native::d3d12::GetD3D12CommandQueue(webgpu::g_device.Get());
-  if (!g.d3d12Device || !g.d3d12Queue) {
-    Log.error("OpenXR: failed to obtain native D3D12 device/queue from Dawn");
-    shutdown();
-    return false;
-  }
-  const LUID devLuid = g.d3d12Device->GetAdapterLuid();
-  if (devLuid.HighPart != g.gfxRequirements.adapterLuid.HighPart ||
-      devLuid.LowPart != g.gfxRequirements.adapterLuid.LowPart) {
-    Log.warn("Dawn device LUID {:#010x}:{:#010x} does NOT match OpenXR requirement; multi-GPU may need adapter forcing",
-             static_cast<uint32_t>(devLuid.HighPart), static_cast<uint32_t>(devLuid.LowPart));
-  } else {
-    Log.info("Dawn device adapter matches OpenXR-required LUID");
-  }
-
-  // 6. Enumerate the primary stereo view configuration (recommended per-eye size).
-  uint32_t viewCount = 0;
-  if (!xr_check(xrEnumerateViewConfigurationViews(g.instance, g.systemId,
-                                                  XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr),
-                "xrEnumerateViewConfigurationViews(count)")) {
-    shutdown();
-    return false;
-  }
-  g.viewConfigs.assign(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
-  if (!xr_check(xrEnumerateViewConfigurationViews(g.instance, g.systemId,
-                                                  XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, viewCount, &viewCount,
-                                                  g.viewConfigs.data()),
-                "xrEnumerateViewConfigurationViews")) {
-    shutdown();
-    return false;
-  }
-  if (!g.viewConfigs.empty()) {
-    Log.info("OpenXR stereo: {} views, recommended per-eye {}x{} (max {}x{}), {} sample(s)", viewCount,
-             g.viewConfigs[0].recommendedImageRectWidth, g.viewConfigs[0].recommendedImageRectHeight,
-             g.viewConfigs[0].maxImageRectWidth, g.viewConfigs[0].maxImageRectHeight,
-             g.viewConfigs[0].recommendedSwapchainSampleCount);
-  }
-
-  // 7. Create the session, sharing Dawn's D3D12 device + queue.
-  XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
-  binding.device = g.d3d12Device.Get();
-  binding.queue = g.d3d12Queue.Get();
-  XrSessionCreateInfo sessionInfo{XR_TYPE_SESSION_CREATE_INFO};
-  sessionInfo.next = &binding;
-  sessionInfo.systemId = g.systemId;
-  if (!xr_check(xrCreateSession(g.instance, &sessionInfo, &g.session), "xrCreateSession")) {
-    shutdown();
-    return false;
-  }
-
-  // 8. Reference space (LOCAL: origin recentered at app start, +Y up, -Z forward).
-  XrReferenceSpaceCreateInfo spaceInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
-  spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-  spaceInfo.poseInReferenceSpace.orientation.w = 1.0f;
-  if (!xr_check(xrCreateReferenceSpace(g.session, &spaceInfo, &g.appSpace), "xrCreateReferenceSpace")) {
-    shutdown();
-    return false;
-  }
-
-  // 9. Create per-eye swapchains, our shared RTs, and wrap them into Dawn.
-  if (!create_swapchains()) {
-    shutdown();
-    return false;
-  }
-
-  // 10. Native D3D12 command infra for the RT -> XR-image copy (runs on Dawn's shared queue).
-  //     Ring-buffered (kCopyRing deep) so the per-frame copy never blocks the CPU.
-  bool copyInfraOk = SUCCEEDED(g.d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.copyFence)));
-  for (uint32_t i = 0; i < XrState::kCopyRing && copyInfraOk; ++i) {
-    copyInfraOk = SUCCEEDED(g.d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                                  IID_PPV_ARGS(&g.copyAlloc[i]))) &&
-                  SUCCEEDED(g.d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.copyAlloc[i].Get(),
-                                                             nullptr, IID_PPV_ARGS(&g.copyList[i])));
-    if (copyInfraOk) {
-      g.copyList[i]->Close();
-    }
-  }
-  if (!copyInfraOk) {
-    Log.error("OpenXR: failed to create D3D12 copy command infrastructure");
-    shutdown();
-    return false;
-  }
-  g.copyFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-
-  g.active = true;
-  Log.info("OpenXR session + reference space + swapchains created (sharing Dawn D3D12 device/queue).");
+  g.instanceReady = true;
   return true;
 }
 
-void shutdown() noexcept {
+// Tear down session-level resources (everything EXCEPT the XrInstance) so a failed or lost
+// session can be retried later without recreating the instance.
+void teardown_session() {
   if (g.sessionRunning && g.session != XR_NULL_HANDLE) {
     xrEndSession(g.session);
-    g.sessionRunning = false;
   }
+  g.sessionRunning = false;
   for (auto& list : g.copyList) {
     list.Reset();
   }
@@ -629,12 +525,183 @@ void shutdown() noexcept {
   }
   g.d3d12Queue.Reset();
   g.d3d12Device.Reset();
+  g.systemId = XR_NULL_SYSTEM_ID;
+  g.sessionState = XR_SESSION_STATE_UNKNOWN;
+  g.frameBegun = false;
+  g.active = false;
+}
+
+// Acquire the HMD system + create session/swapchains/copy infra (steps 3-10). Retryable:
+// when no headset is connected yet, xrGetSystem fails -> we return false WITHOUT tearing down
+// the instance (and log only once), so begin_frame() can retry when an HMD connects later.
+bool ensure_session() {
+  if (g.active) {
+    return true;
+  }
+  if (!g.instanceReady) {
+    return false;
+  }
+
+  // 3. Acquire the HMD system. Unavailable until a headset connects -> quiet retry.
+  XrSystemGetInfo sysInfo{XR_TYPE_SYSTEM_GET_INFO};
+  sysInfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+  const XrResult sysRes = xrGetSystem(g.instance, &sysInfo, &g.systemId);
+  if (XR_FAILED(sysRes)) {
+    if (!g.hmdWaitLogged) {
+      g.hmdWaitLogged = true;
+      Log.info("OpenXR: no HMD available yet (xrGetSystem={}); will retry when a headset connects",
+               static_cast<int>(sysRes));
+    }
+    return false;
+  }
+  g.hmdWaitLogged = false; // reset so a later disconnect/reconnect logs again
+  XrSystemProperties sysProps{XR_TYPE_SYSTEM_PROPERTIES};
+  if (XR_SUCCEEDED(xrGetSystemProperties(g.instance, g.systemId, &sysProps))) {
+    Log.info("OpenXR system: {} (max swapchain {}x{}, {} views)", sysProps.systemName,
+             sysProps.graphicsProperties.maxSwapchainImageWidth,
+             sysProps.graphicsProperties.maxSwapchainImageHeight,
+             sysProps.graphicsProperties.maxLayerCount);
+  }
+
+  // 4. Query D3D12 graphics requirements: the adapter LUID Dawn must match, plus
+  //    the minimum feature level.
+  if (!xr_check(xrGetInstanceProcAddr(g.instance, "xrGetD3D12GraphicsRequirementsKHR",
+                                      reinterpret_cast<PFN_xrVoidFunction*>(&g.pfnGetD3D12Requirements)),
+                "xrGetInstanceProcAddr(xrGetD3D12GraphicsRequirementsKHR)")) {
+    teardown_session();
+    return false;
+  }
+  if (!xr_check(g.pfnGetD3D12Requirements(g.instance, g.systemId, &g.gfxRequirements),
+                "xrGetD3D12GraphicsRequirementsKHR")) {
+    teardown_session();
+    return false;
+  }
+  Log.info("OpenXR D3D12 requirement: adapter LUID {:#010x}:{:#010x}, min feature level {:#x}",
+           static_cast<uint32_t>(g.gfxRequirements.adapterLuid.HighPart),
+           static_cast<uint32_t>(g.gfxRequirements.adapterLuid.LowPart),
+           static_cast<uint32_t>(g.gfxRequirements.minFeatureLevel));
+
+  // 5. Share Dawn's native D3D12 device + queue with OpenXR.
+  if (!webgpu::g_device) {
+    Log.error("OpenXR: Dawn device unavailable");
+    teardown_session();
+    return false;
+  }
+  g.d3d12Device = dawn::native::d3d12::GetD3D12Device(webgpu::g_device.Get());
+  g.d3d12Queue = dawn::native::d3d12::GetD3D12CommandQueue(webgpu::g_device.Get());
+  if (!g.d3d12Device || !g.d3d12Queue) {
+    Log.error("OpenXR: failed to obtain native D3D12 device/queue from Dawn");
+    teardown_session();
+    return false;
+  }
+  const LUID devLuid = g.d3d12Device->GetAdapterLuid();
+  if (devLuid.HighPart != g.gfxRequirements.adapterLuid.HighPart ||
+      devLuid.LowPart != g.gfxRequirements.adapterLuid.LowPart) {
+    Log.warn("Dawn device LUID {:#010x}:{:#010x} does NOT match OpenXR requirement; multi-GPU may need adapter forcing",
+             static_cast<uint32_t>(devLuid.HighPart), static_cast<uint32_t>(devLuid.LowPart));
+  } else {
+    Log.info("Dawn device adapter matches OpenXR-required LUID");
+  }
+
+  // 6. Enumerate the primary stereo view configuration (recommended per-eye size).
+  uint32_t viewCount = 0;
+  if (!xr_check(xrEnumerateViewConfigurationViews(g.instance, g.systemId,
+                                                  XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, 0, &viewCount, nullptr),
+                "xrEnumerateViewConfigurationViews(count)")) {
+    teardown_session();
+    return false;
+  }
+  g.viewConfigs.assign(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+  if (!xr_check(xrEnumerateViewConfigurationViews(g.instance, g.systemId,
+                                                  XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO, viewCount, &viewCount,
+                                                  g.viewConfigs.data()),
+                "xrEnumerateViewConfigurationViews")) {
+    teardown_session();
+    return false;
+  }
+  if (!g.viewConfigs.empty()) {
+    Log.info("OpenXR stereo: {} views, recommended per-eye {}x{} (max {}x{}), {} sample(s)", viewCount,
+             g.viewConfigs[0].recommendedImageRectWidth, g.viewConfigs[0].recommendedImageRectHeight,
+             g.viewConfigs[0].maxImageRectWidth, g.viewConfigs[0].maxImageRectHeight,
+             g.viewConfigs[0].recommendedSwapchainSampleCount);
+  }
+
+  // 7. Create the session, sharing Dawn's D3D12 device + queue.
+  XrGraphicsBindingD3D12KHR binding{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+  binding.device = g.d3d12Device.Get();
+  binding.queue = g.d3d12Queue.Get();
+  XrSessionCreateInfo sessionInfo{XR_TYPE_SESSION_CREATE_INFO};
+  sessionInfo.next = &binding;
+  sessionInfo.systemId = g.systemId;
+  if (!xr_check(xrCreateSession(g.instance, &sessionInfo, &g.session), "xrCreateSession")) {
+    teardown_session();
+    return false;
+  }
+
+  // 8. Reference space (LOCAL: origin recentered at app start, +Y up, -Z forward).
+  XrReferenceSpaceCreateInfo spaceInfo{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+  spaceInfo.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+  spaceInfo.poseInReferenceSpace.orientation.w = 1.0f;
+  if (!xr_check(xrCreateReferenceSpace(g.session, &spaceInfo, &g.appSpace), "xrCreateReferenceSpace")) {
+    teardown_session();
+    return false;
+  }
+
+  // 9. Create per-eye swapchains, our shared RTs, and wrap them into Dawn.
+  if (!create_swapchains()) {
+    teardown_session();
+    return false;
+  }
+
+  // 10. Native D3D12 command infra for the RT -> XR-image copy (runs on Dawn's shared queue).
+  //     Ring-buffered (kCopyRing deep) so the per-frame copy never blocks the CPU.
+  bool copyInfraOk = SUCCEEDED(g.d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g.copyFence)));
+  for (uint32_t i = 0; i < XrState::kCopyRing && copyInfraOk; ++i) {
+    copyInfraOk = SUCCEEDED(g.d3d12Device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                                  IID_PPV_ARGS(&g.copyAlloc[i]))) &&
+                  SUCCEEDED(g.d3d12Device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.copyAlloc[i].Get(),
+                                                             nullptr, IID_PPV_ARGS(&g.copyList[i])));
+    if (copyInfraOk) {
+      g.copyList[i]->Close();
+    }
+  }
+  if (!copyInfraOk) {
+    Log.error("OpenXR: failed to create D3D12 copy command infrastructure");
+    teardown_session();
+    return false;
+  }
+  g.copyFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  g.copyFenceValue = 0;
+  g.copyFenceValueAt = {};
+  g.copyRing = 0;
+
+  g.active = true;
+  Log.info("OpenXR session + reference space + swapchains created (sharing Dawn D3D12 device/queue).");
+  return true;
+}
+} // namespace
+
+bool initialize() noexcept {
+  if (g.active) {
+    return true;
+  }
+  if (!is_enabled()) {
+    return false;
+  }
+  if (!ensure_instance()) {
+    return false;
+  }
+  // No HMD connected yet is fine: begin_frame() retries session setup until one appears.
+  return ensure_session();
+}
+
+void shutdown() noexcept {
+  teardown_session();
   if (g.instance != XR_NULL_HANDLE) {
     xrDestroyInstance(g.instance);
     g.instance = XR_NULL_HANDLE;
   }
-  g.systemId = XR_NULL_SYSTEM_ID;
-  g.active = false;
+  g.instanceReady = false;
 }
 
 void begin_frame() noexcept {
@@ -643,7 +710,15 @@ void begin_frame() noexcept {
   g.stereoReady = false;
   g.activeEye = -1;
   if (!g.active) {
-    return;
+    // The headset may be connected after launch: periodically retry session setup (cheap when
+    // no HMD is present -- it bails at xrGetSystem). The instance is created once at startup.
+    if (is_enabled() && g.instanceReady && --g.initRetryCountdown <= 0) {
+      g.initRetryCountdown = 120; // ~1-2s between attempts
+      ensure_session();
+    }
+    if (!g.active) {
+      return;
+    }
   }
   if (!g.tunablesRead) {
     g.tunablesRead = true;
@@ -665,8 +740,31 @@ void begin_frame() noexcept {
     if (const char* v = std::getenv("AURORA_VR_SKIP_SHADOWS")) {
       g.skipShadows = v[0] != '0';
     }
-    Log.info("OpenXR stereo render-twice {} (AURORA_VR_SCALE={} units/m, AURORA_VR_IPD_SCALE={}, skipShadows={})",
-             g.stereoEnabled ? "ENABLED" : "disabled (mono copy)", g.gameUnitsPerMeter, g.ipdScale, g.skipShadows);
+    if (const char* v = std::getenv("AURORA_VR_HUD_DISPARITY")) {
+      g.hudDisparity = static_cast<float>(std::atof(v));
+    }
+    if (const char* v = std::getenv("AURORA_VR_HUD_SCALE")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.hudScale = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_HUD_OFFSET_Y")) {
+      g.hudOffsetY = static_cast<float>(std::atof(v));
+    }
+    if (const char* v = std::getenv("AURORA_VR_UI_SCALE")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.uiScale = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_UI_DISPARITY")) {
+      g.uiDisparity = static_cast<float>(std::atof(v));
+    }
+    Log.info("OpenXR stereo render-twice {} (SCALE={} units/m, IPD_SCALE={}, skipShadows={}, hudDisparity={}, "
+             "hudScale={}, hudOffsetY={}, uiScale={}, uiDisparity={})",
+             g.stereoEnabled ? "ENABLED" : "disabled (mono copy)", g.gameUnitsPerMeter, g.ipdScale, g.skipShadows,
+             g.hudDisparity, g.hudScale, g.hudOffsetY, g.uiScale, g.uiDisparity);
   }
 
   poll_events();
@@ -736,6 +834,152 @@ void blit_mono(const wgpu::CommandEncoder& enc) noexcept {
   g.accessOpen = true;
   record_present_to_eye(enc, 0);
   record_present_to_eye(enc, 1);
+}
+
+namespace {
+// Premultiplied-alpha "over" composite (One, OneMinusSrcAlpha) used to draw a finished UI overlay
+// texture on top of each eye RT. A per-eye uniform shrinks the panel (uiScale) and shifts it
+// horizontally (±uiDisparity) so the flat UI floats at a comfortable depth instead of being
+// pasted screen-locked on the face -- the same treatment the GX HUD gets via hud_proj.
+wgpu::RenderPipeline g_overlayPipeline;
+wgpu::BindGroupLayout g_overlayBgl;
+wgpu::Buffer g_overlayParams; // 2 dynamic slots (256B-aligned), one per eye
+constexpr uint32_t kOverlayParamStride = 256;
+
+void ensure_overlay_pipeline() {
+  if (g_overlayPipeline) {
+    return;
+  }
+  static constexpr char kShader[] = R"(
+struct Params { scale: f32, dx: f32, dy: f32, pad: f32 };
+@group(0) @binding(0) var s: sampler;
+@group(0) @binding(1) var t: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> p: Params;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+var<private> verts: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2(-1.0, 1.0), vec2(-1.0, -3.0), vec2(3.0, 1.0));
+var<private> uvs: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2(0.0, 0.0), vec2(0.0, 2.0), vec2(2.0, 0.0));
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+  var o: VsOut;
+  let q = verts[i] * p.scale + vec2<f32>(p.dx, p.dy);
+  o.pos = vec4<f32>(q, 0.0, 1.0);
+  o.uv = uvs[i];
+  return o;
+}
+@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSample(t, s, in.uv);
+}
+)";
+  wgpu::ShaderSourceWGSL wgsl{};
+  wgsl.code = kShader;
+  const wgpu::ShaderModuleDescriptor smd{.nextInChain = &wgsl, .label = "XR UI overlay composite"};
+  const wgpu::ShaderModule module = webgpu::g_device.CreateShaderModule(&smd);
+
+  const std::array bglEntries{
+      wgpu::BindGroupLayoutEntry{
+          .binding = 0,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .sampler = wgpu::SamplerBindingLayout{.type = wgpu::SamplerBindingType::Filtering},
+      },
+      wgpu::BindGroupLayoutEntry{
+          .binding = 1,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .texture =
+              wgpu::TextureBindingLayout{
+                  .sampleType = wgpu::TextureSampleType::Float,
+                  .viewDimension = wgpu::TextureViewDimension::e2D,
+              },
+      },
+      wgpu::BindGroupLayoutEntry{
+          .binding = 2,
+          .visibility = wgpu::ShaderStage::Vertex,
+          .buffer =
+              wgpu::BufferBindingLayout{
+                  .type = wgpu::BufferBindingType::Uniform,
+                  .hasDynamicOffset = true,
+                  .minBindingSize = 16,
+              },
+      },
+  };
+  const wgpu::BindGroupLayoutDescriptor bglDesc{.entryCount = bglEntries.size(), .entries = bglEntries.data()};
+  g_overlayBgl = webgpu::g_device.CreateBindGroupLayout(&bglDesc);
+  const wgpu::PipelineLayoutDescriptor plDesc{.bindGroupLayoutCount = 1, .bindGroupLayouts = &g_overlayBgl};
+  const wgpu::PipelineLayout layout = webgpu::g_device.CreatePipelineLayout(&plDesc);
+
+  const wgpu::BufferDescriptor paramDesc{
+      .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+      .size = kOverlayParamStride * 2,
+  };
+  g_overlayParams = webgpu::g_device.CreateBuffer(&paramDesc);
+
+  const wgpu::BlendState blend{
+      .color = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha},
+      .alpha = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha},
+  };
+  const wgpu::ColorTargetState colorTarget{
+      .format = wgpu::TextureFormat::BGRA8Unorm, // eye RTs are imported as BGRA8Unorm
+      .blend = &blend,
+      .writeMask = wgpu::ColorWriteMask::All,
+  };
+  const wgpu::FragmentState fragmentState{
+      .module = module,
+      .entryPoint = "fs_main",
+      .targetCount = 1,
+      .targets = &colorTarget,
+  };
+  const wgpu::RenderPipelineDescriptor rpd{
+      .label = "XR UI overlay pipeline",
+      .layout = layout,
+      .vertex = {.module = module, .entryPoint = "vs_main"},
+      .primitive = {.topology = wgpu::PrimitiveTopology::TriangleList},
+      .multisample = {.count = 1, .mask = UINT32_MAX},
+      .fragment = &fragmentState,
+  };
+  g_overlayPipeline = webgpu::g_device.CreateRenderPipeline(&rpd);
+}
+} // namespace
+
+void composite_overlay_into_eyes(const wgpu::CommandEncoder& enc, const webgpu::TextureWithSampler& overlay) noexcept {
+  if (!g.active || !g.accessOpen || !overlay.view) {
+    return;
+  }
+  ensure_overlay_pipeline();
+
+  // Per-eye {scale, dx, dy, pad}: shrink toward centre + horizontal disparity for depth (eye 0 =
+  // left shifts right -> converge in front), matching the HUD's hud_proj convention.
+  const float p0[4] = {g.uiScale, +g.uiDisparity, 0.f, 0.f};
+  const float p1[4] = {g.uiScale, -g.uiDisparity, 0.f, 0.f};
+  webgpu::g_queue.WriteBuffer(g_overlayParams, 0, p0, sizeof(p0));
+  webgpu::g_queue.WriteBuffer(g_overlayParams, kOverlayParamStride, p1, sizeof(p1));
+
+  const std::array bgEntries{
+      wgpu::BindGroupEntry{.binding = 0, .sampler = overlay.sampler},
+      wgpu::BindGroupEntry{.binding = 1, .textureView = overlay.view},
+      wgpu::BindGroupEntry{.binding = 2, .buffer = g_overlayParams, .offset = 0, .size = 16},
+  };
+  const wgpu::BindGroupDescriptor bgDesc{
+      .layout = g_overlayBgl,
+      .entryCount = bgEntries.size(),
+      .entries = bgEntries.data(),
+  };
+  const wgpu::BindGroup bindGroup = webgpu::g_device.CreateBindGroup(&bgDesc);
+
+  for (uint32_t eye = 0; eye < 2; ++eye) {
+    auto& sc = g.eyes[eye];
+    wgpu::RenderPassColorAttachment att{};
+    att.view = sc.ownRTView;
+    att.loadOp = wgpu::LoadOp::Load; // preserve the scene already rendered into the eye RT
+    att.storeOp = wgpu::StoreOp::Store;
+    wgpu::RenderPassDescriptor rp{};
+    rp.colorAttachmentCount = 1;
+    rp.colorAttachments = &att;
+    wgpu::RenderPassEncoder pass = enc.BeginRenderPass(&rp);
+    pass.SetPipeline(g_overlayPipeline);
+    const uint32_t dynOffset = eye * kOverlayParamStride;
+    pass.SetBindGroup(0, bindGroup, 1, &dynOffset);
+    pass.SetViewport(0.f, 0.f, static_cast<float>(sc.width), static_cast<float>(sc.height), 0.f, 1.f);
+    pass.Draw(3);
+    pass.End();
+  }
 }
 
 void end_frame() noexcept {

@@ -44,6 +44,7 @@ TextureWithSampler g_depthBuffer;
 // EFB -> XFB copy pipeline
 static wgpu::BindGroupLayout g_CopyBindGroupLayout;
 wgpu::RenderPipeline g_CopyPipeline;
+wgpu::RenderPipeline g_OverlayBlendPipeline;
 wgpu::BindGroup g_CopyBindGroup;
 static AuroraSampler g_Resampler = SAMPLER_BILINEAR;
 static wgpu::BindGroupLayout g_ResampleBindGroupLayout;
@@ -474,6 +475,68 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
       .fragment = &fragmentState,
   };
   g_CopyPipeline = g_device.CreateRenderPipeline(&pipelineDescriptor);
+
+  // Overlay blend pipeline: same fullscreen-triangle sampler, but outputs the sampled color with
+  // its alpha and blends "over" (premultiplied) the target. Used to composite the UI-only
+  // Dusklight overlay onto the swapchain in the VR path without re-rendering the UI.
+  static constexpr char overlayShaderSource[] = R"(
+@group(0) @binding(0) var s: sampler;
+@group(0) @binding(1) var t: texture_2d<f32>;
+struct VO { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+var<private> verts: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2(-1.0, 1.0), vec2(-1.0, -3.0), vec2(3.0, 1.0));
+var<private> uvs: array<vec2<f32>, 3> = array<vec2<f32>, 3>(vec2(0.0, 0.0), vec2(0.0, 2.0), vec2(2.0, 0.0));
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VO {
+  var o: VO;
+  o.pos = vec4<f32>(verts[i], 0.0, 1.0);
+  o.uv = uvs[i];
+  return o;
+}
+@fragment fn fs_main(in: VO) -> @location(0) vec4<f32> {
+  return textureSample(t, s, in.uv);
+}
+)";
+  wgpu::ShaderSourceWGSL overlaySourceDescriptor{};
+  overlaySourceDescriptor.code = overlayShaderSource;
+  const wgpu::ShaderModuleDescriptor overlayModuleDescriptor{
+      .nextInChain = &overlaySourceDescriptor,
+      .label = "Overlay Blend Module",
+  };
+  auto overlayModule = g_device.CreateShaderModule(&overlayModuleDescriptor);
+  const wgpu::BlendState overlayBlend{
+      .color = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha},
+      .alpha = {wgpu::BlendOperation::Add, wgpu::BlendFactor::One, wgpu::BlendFactor::OneMinusSrcAlpha},
+  };
+  const std::array overlayColorTargets{wgpu::ColorTargetState{
+      .format = g_graphicsConfig.surfaceConfiguration.format,
+      .blend = &overlayBlend,
+      .writeMask = wgpu::ColorWriteMask::All,
+  }};
+  const wgpu::FragmentState overlayFragmentState{
+      .module = overlayModule,
+      .entryPoint = "fs_main",
+      .targetCount = overlayColorTargets.size(),
+      .targets = overlayColorTargets.data(),
+  };
+  const wgpu::RenderPipelineDescriptor overlayPipelineDescriptor{
+      .label = "Overlay Blend Pipeline",
+      .layout = pipelineLayout, // reuse the copy pipeline layout (g_CopyBindGroupLayout)
+      .vertex =
+          wgpu::VertexState{
+              .module = overlayModule,
+              .entryPoint = "vs_main",
+          },
+      .primitive =
+          wgpu::PrimitiveState{
+              .topology = wgpu::PrimitiveTopology::TriangleList,
+          },
+      .multisample =
+          wgpu::MultisampleState{
+              .count = 1,
+              .mask = UINT32_MAX,
+          },
+      .fragment = &overlayFragmentState,
+  };
+  g_OverlayBlendPipeline = g_device.CreateRenderPipeline(&overlayPipelineDescriptor);
 }
 
 void create_resample_pipeline() {
@@ -945,6 +1008,7 @@ bool initialize(AuroraBackend auroraBackend) {
 void shutdown() {
   g_CopyBindGroupLayout = {};
   g_CopyPipeline = {};
+  g_OverlayBlendPipeline = {};
   g_CopyBindGroup = {};
   g_ResampleBindGroupLayout = {};
   g_ResamplePipeline = {};

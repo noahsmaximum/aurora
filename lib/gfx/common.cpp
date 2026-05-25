@@ -268,6 +268,11 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
                   Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat) {
   // Resolve current render pass
   auto& prevPass = g_renderPasses[g_currentRenderPass];
+  if (texture) {
+    // Mark as scene-derived this frame so the OpenXR HUD-depth path won't treat composites
+    // that sample it (bloom/glow/atmosphere) as HUD sprites.
+    texture->lastResolveFrame = g_frameIndex;
+  }
   prevPass.resolveTarget = std::move(texture);
   prevPass.resolveRect = rect;
   prevPass.resolveFormat = resolveFormat;

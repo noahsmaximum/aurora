@@ -274,10 +274,31 @@ void end_frame() noexcept {
   };
   auto encoder = g_device.CreateCommandEncoder(&encoderDescriptor);
   gfx::end_frame(encoder);
+#if AURORA_ENABLE_RMLUI
+  // The Dusklight UI is rendered at most ONCE per frame. In the VR/stereo path it's rendered
+  // UI-only (transparent) here and composited into both the eyes and the desktop; otherwise the
+  // desktop present block below renders it the normal scene-seeded way (frosted glass). Rendering
+  // it once avoids the shared-state corruption that came from rendering RmlUi twice in a frame.
+  rmlui::RenderOutput uiOverlay{};
+  bool uiOverlayActive = false; // uiOverlay holds this frame's UI-only render (VR path)
+#endif
 #ifdef AURORA_ENABLE_OPENXR
   if (xr::frame_should_render() && xr::stereo_active()) {
     // Render the recorded pass list once per eye into the eye RTs (render-twice).
     xr::render_frame(encoder);
+#if AURORA_ENABLE_RMLUI
+    if (rmlui::is_initialized()) {
+      const auto uiViewport = webgpu::calculate_present_viewport(
+          webgpu::g_graphicsConfig.surfaceConfiguration.width,
+          webgpu::g_graphicsConfig.surfaceConfiguration.height, webgpu::present_source().size.width,
+          webgpu::present_source().size.height);
+      uiOverlay = rmlui::render(encoder, uiViewport, webgpu::present_source(), /*transparentBackground=*/true);
+      uiOverlayActive = true;
+      if (uiOverlay.texture != nullptr) {
+        xr::composite_overlay_into_eyes(encoder, *uiOverlay.texture);
+      }
+    }
+#endif
   } else {
     gfx::render(encoder);
     if (xr::frame_should_render()) {
@@ -297,7 +318,10 @@ void end_frame() noexcept {
       const auto& resampledSource = webgpu::resample_present_source(encoder, viewport);
       wgpu::BindGroup presentBindGroup = webgpu::create_copy_bind_group(resampledSource);
     #if AURORA_ENABLE_RMLUI
-      if (rmlui::is_initialized()) {
+      // Non-stereo: render the UI the normal scene-seeded way (keeps frosted glass) and fold it
+      // into the present copy. In the stereo path the UI was already rendered UI-only above and is
+      // composited over the desktop as a separate blend pass after the EFB copy.
+      if (rmlui::is_initialized() && !uiOverlayActive) {
         const auto rmlOutput = rmlui::render(encoder, viewport, resampledSource);
         if (rmlOutput.texture != nullptr) {
           presentBindGroup = rmlOutput.copyBindGroup;
@@ -326,6 +350,30 @@ void end_frame() noexcept {
         pass.Draw(3);
         pass.End();
       }
+    #if AURORA_ENABLE_RMLUI
+      // Stereo/VR path: the UI was rendered UI-only above; composite it over the just-copied scene
+      // on the desktop too (premultiplied "over"), matching what the eyes get.
+      if (uiOverlayActive && uiOverlay.texture != nullptr) {
+        const std::array attachments{
+            wgpu::RenderPassColorAttachment{
+                .view = g_currentView,
+                .loadOp = wgpu::LoadOp::Load,
+                .storeOp = wgpu::StoreOp::Store,
+            },
+        };
+        const wgpu::RenderPassDescriptor renderPassDescriptor{
+            .label = "UI overlay composite pass",
+            .colorAttachmentCount = attachments.size(),
+            .colorAttachments = attachments.data(),
+        };
+        const auto pass = encoder.BeginRenderPass(&renderPassDescriptor);
+        pass.SetPipeline(webgpu::g_OverlayBlendPipeline);
+        pass.SetBindGroup(0, uiOverlay.copyBindGroup, 0, nullptr);
+        pass.SetViewport(viewport.left, viewport.top, viewport.width, viewport.height, viewport.znear, viewport.zfar);
+        pass.Draw(3);
+        pass.End();
+      }
+    #endif
       {
         const std::array attachments{
             wgpu::RenderPassColorAttachment{
