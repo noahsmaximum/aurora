@@ -39,6 +39,12 @@ struct TextureRef {
   // Frame index in which this texture was last written as a resolve/EFB-copy target. Lets
   // the OpenXR HUD-depth path tell scene composites (which sample these) from real HUD sprites.
   uint32_t lastResolveFrame = UINT32_MAX;
+  // True if the most recent resolve into this texture copied from the main EFB (not an offscreen
+  // scratch target). Screen-space reflection/refraction (water) copies the EFB and re-projects it;
+  // shadow maps and bloom intermediates resolve from offscreen targets. The OpenXR per-eye path
+  // uses this to correct ONLY screen-space projective texturing (water) and never the light-space
+  // projection of shadow receivers.
+  bool lastResolveFromEfb = false;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
              wgpu::Extent3D size, wgpu::TextureFormat format, uint32_t mipCount, u32 gxFormat)

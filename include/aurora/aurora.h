@@ -136,6 +136,21 @@ void aurora_set_pause_on_focus_lost(bool value);
 void aurora_set_background_input(bool value);
 void aurora_set_resampler(AuroraSampler sampler);
 
+// VR/OpenXR: how to place the 2D/HUD draw group that follows, in stereo.
+typedef enum {
+  AURORA_XR_HUD_LAYER_HUD = 0,     // head-locked, floats at a comfortable depth (hearts/rupees/buttons)
+  AURORA_XR_HUD_LAYER_MENU = 1,    // world-locked panel (pause/item/map/save screens)
+  AURORA_XR_HUD_LAYER_MESSAGE = 2, // head-locked, smaller + closer (speech boxes/subtitles)
+} AuroraXrHudLayer;
+// Tag subsequent 2D draws with a placement layer. No-op unless OpenXR stereo is active. The layer
+// resets to HUD at the start of every frame, so the game only needs to flag the menu/message groups.
+void aurora_xr_set_hud_layer(AuroraXrHudLayer layer);
+
+// VR: world-lock the 3D menu models (pause-menu Link model / item models) onto the menu panel.
+// Pass the item-view matrix (row-major 3x4, i.e. the J3D Mtx the game would set as the view) before
+// drawing them; pass NULL after. No-op unless OpenXR stereo is active; cleared each frame.
+void aurora_xr_set_item3d_view(const float* mtx3x4);
+
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);
 

@@ -83,11 +83,28 @@ struct XrState {
   float gameUnitsPerMeter = 100.f; // AURORA_VR_SCALE (TP world scale is unknown; tune in headset)
   float ipdScale = 1.f;           // AURORA_VR_IPD_SCALE -> scales only the inter-eye separation
   bool skipShadows = true;        // AURORA_VR_SKIP_SHADOWS -> skip eye-independent shadow/prepass for eye 1
-  float hudDisparity = 0.025f;    // AURORA_VR_HUD_DISPARITY -> per-eye NDC x shift (HUD depth)
-  float hudScale = 1.f;           // AURORA_VR_HUD_SCALE -> uniform shrink of the 2D/HUD layer
-  float hudOffsetY = 0.f;         // AURORA_VR_HUD_OFFSET_Y -> NDC vertical shift of the HUD (+ = up)
-  float uiScale = 0.6f;           // AURORA_VR_UI_SCALE -> shrink the Dusklight UI overlay panel
-  float uiDisparity = 0.04f;      // AURORA_VR_UI_DISPARITY -> per-eye NDC x shift (UI panel depth)
+  float hudDisparity = 0.25f;     // AURORA_VR_HUD_DISPARITY -> per-eye NDC x shift (HUD depth)
+  float hudScale = 0.4f;          // AURORA_VR_HUD_SCALE -> uniform shrink of the 2D/HUD layer
+  float hudOffsetY = 0.15f;       // AURORA_VR_HUD_OFFSET_Y -> NDC vertical shift of the HUD (+ = up)
+  float uiScale = 0.3f;           // AURORA_VR_UI_SCALE -> shrink the Dusklight UI overlay panel
+  float uiDisparity = 0.25f;      // AURORA_VR_UI_DISPARITY -> per-eye NDC x shift (UI panel depth)
+  int waterMode = 4;              // AURORA_VR_WATER -> screen-space reflection handling in stereo:
+                                 // 0=off 1=mono 2=reproject 3=center 4=skip(default; cull EFB-copy
+                                 // reflection/distortion in VR -- clean, can't be head-tracked-correct)
+  // --- 2D/HUD placement layer (AuroraXrHudLayer): 0=HUD(head-locked float) 1=MENU(world-locked
+  //     panel) 2=MESSAGE(head-locked, smaller+closer). Set per draw-group by the game; reset to 0
+  //     each begin_frame. ---
+  int hudLayer = 0;
+  float menuDistance = 1.5f;     // AURORA_VR_MENU_DISTANCE (m) -> world panel distance in front
+  float menuHeight = -0.1f;      // AURORA_VR_MENU_HEIGHT (m)   -> world panel centre height (LOCAL y)
+  float menuWidth = 1.6f;        // AURORA_VR_MENU_WIDTH (m)    -> world panel full width
+  float menuAspect = 1.7778f;    // AURORA_VR_MENU_ASPECT (w/h) -> panel height = width / aspect
+  float speechScale = 0.5f;      // AURORA_VR_SPEECH_SCALE      -> shrink the speech/subtitle layer
+  float speechDisparity = 0.05f; // AURORA_VR_SPEECH_DISPARITY  -> per-eye NDC x shift (bigger=closer)
+  // --- World-locked 3D menu items (pause-menu Link model + item models). The game passes the
+  //     item-view matrix; we anchor the model onto the world panel in tracking space. ---
+  bool lockItems = true;         // AURORA_VR_LOCK_ITEMS -> world-lock the 3D menu items (else eye_proj)
+  bool item3dActive = false;     // set by the game around the 3D-item draws (this frame)
   // Per-frame XR state (between begin_frame and end_frame).
   bool frameBegun = false;        // xrBeginFrame issued; must be matched by xrEndFrame
   bool shouldRender = false;      // frameState.shouldRender
@@ -99,6 +116,8 @@ struct XrState {
   // Per-eye transforms computed at begin_frame when stereoReady.
   std::array<Mat4x4<float>, 2> eyeView{}; // game view-space -> physical eye-space (E)
   std::array<float, 2> fovSx{}, fovOx{}, fovSy{}, fovOy{}; // off-axis frustum X/Y terms
+  Mat4x4<float> centerView{};                             // cyclopean (head-centre) view, no IPD offset
+  float centerSx = 0.f, centerOx = 0.f, centerSy = 0.f, centerOy = 0.f; // centre off-axis frustum
 };
 XrState g;
 
@@ -289,6 +308,7 @@ bool build_eye_xforms() {
   const float cx = (p0.x + p1.x) * 0.5f;
   const float cy = (p0.y + p1.y) * 0.5f;
   const float cz = (p0.z + p1.z) * 0.5f;
+  float clt = 0.f, crt = 0.f, cut = 0.f, cdt = 0.f; // accumulated tan-fov for the centre frustum
 
   for (int eye = 0; eye < 2; ++eye) {
     const auto& fov = g.views[eye].fov;
@@ -296,6 +316,10 @@ bool build_eye_xforms() {
     const float r = std::tan(fov.angleRight);
     const float u = std::tan(fov.angleUp);
     const float d = std::tan(fov.angleDown);
+    clt += l;
+    crt += r;
+    cut += u;
+    cdt += d;
     const float w = r - l;
     const float h = u - d;
     if (std::abs(w) < 1e-6f || std::abs(h) < 1e-6f) {
@@ -325,6 +349,32 @@ bool build_eye_xforms() {
     E.m2 = Vec4<float>{R[0][2], R[1][2], R[2][2], t2};
     E.m3 = Vec4<float>{0.f, 0.f, 0.f, 1.f};
   }
+
+  // Cyclopean (centre) transform: the head-centre pose with the averaged frustum and NO per-eye
+  // IPD offset. Used for zero-disparity but head-tracked reflections (AURORA_VR_WATER=center) so a
+  // screen-space reflection follows the head (not frozen to the screen) without doubling.
+  const float cw = (crt - clt) * 0.5f;
+  const float ch = (cut - cdt) * 0.5f;
+  if (std::abs(cw) < 1e-6f || std::abs(ch) < 1e-6f) {
+    return false;
+  }
+  g.centerSx = 2.f / cw;
+  g.centerOx = (crt + clt) * 0.5f / cw;
+  g.centerSy = 2.f / ch;
+  g.centerOy = (cut + cdt) * 0.5f / ch;
+  const float ax = cx * g.gameUnitsPerMeter;
+  const float ay = cy * g.gameUnitsPerMeter;
+  const float az = cz * g.gameUnitsPerMeter;
+  float Rc[3][3];
+  quat_to_rotation(g.views[0].pose.orientation, Rc); // both eyes share head orientation
+  const float ct0 = -(Rc[0][0] * ax + Rc[1][0] * ay + Rc[2][0] * az);
+  const float ct1 = -(Rc[0][1] * ax + Rc[1][1] * ay + Rc[2][1] * az);
+  const float ct2 = -(Rc[0][2] * ax + Rc[1][2] * ay + Rc[2][2] * az);
+  Mat4x4<float>& Ec = g.centerView;
+  Ec.m0 = Vec4<float>{Rc[0][0], Rc[1][0], Rc[2][0], ct0};
+  Ec.m1 = Vec4<float>{Rc[0][1], Rc[1][1], Rc[2][1], ct1};
+  Ec.m2 = Vec4<float>{Rc[0][2], Rc[1][2], Rc[2][2], ct2};
+  Ec.m3 = Vec4<float>{0.f, 0.f, 0.f, 1.f};
   return true;
 }
 
@@ -400,6 +450,17 @@ bool is_enabled() noexcept {
 int active_eye() noexcept { return g.activeEye; }
 void set_active_eye(int eye) noexcept { g.activeEye = eye; }
 bool stereo_active() noexcept { return g.stereoReady; }
+int water_mode() noexcept { return g.waterMode; }
+void set_hud_layer(int layer) noexcept { g.hudLayer = layer; }
+// World-lock the 3D menu models only while a menu panel is actually up (hudLayer==MENU) -- the title
+// screen also renders through the item path and must NOT be world-locked (it has no panel).
+bool item3d_locked() noexcept { return g.lockItems && g.item3dActive && g.hudLayer == 1; }
+
+void set_item3d_view(const float* m3x4) noexcept {
+  // The framed item view is mapped onto the menu panel via menu_world_proj using the item's own
+  // projection, so we only need a flag (non-null) here; the matrix arg is unused.
+  g.item3dActive = (m3x4 != nullptr);
+}
 bool frame_should_render() noexcept { return g.frameBegun && g.shouldRender; }
 
 Mat4x4<float> eye_proj(int eye, const Mat4x4<float>& gameProj) noexcept {
@@ -417,14 +478,75 @@ Mat4x4<float> eye_proj(int eye, const Mat4x4<float>& gameProj) noexcept {
   return g.eyeView[eye] * P;
 }
 
+Mat4x4<float> center_proj(const Mat4x4<float>& gameProj) noexcept {
+  // Cyclopean projection: same construction as eye_proj but with the head-centre view and the
+  // averaged frustum (no per-eye IPD offset). Reflections rebuilt through this are head-tracked
+  // yet identical in both eyes -> zero disparity (stable, no "portal") instead of screen-frozen.
+  const float p4 = gameProj.m2[2];
+  const float p5 = gameProj.m2[3];
+  Mat4x4<float> P{};
+  P.m0 = Vec4<float>{g.centerSx, 0.f, g.centerOx, 0.f};
+  P.m1 = Vec4<float>{0.f, g.centerSy, g.centerOy, 0.f};
+  P.m2 = Vec4<float>{0.f, 0.f, p4, p5};
+  P.m3 = Vec4<float>{0.f, 0.f, -1.f, 0.f};
+  return g.centerView * P;
+}
+
+Mat4x4<float> menu_world_proj(int eye, const Mat4x4<float>& gameOrtho) noexcept {
+  // Place the 2D menu on a billboard fixed in LOCAL (tracking) space so the head can look around it
+  // (world-locked). The menu's clip-space square [-1,1]^2 (from gameOrtho) maps onto a quad of size
+  // menuWidth x menuWidth/aspect, centred menuDistance metres in front of the recenter origin
+  // (forward = -Z) at menuHeight, then projected through the real per-eye view+frustum (metres).
+  // clip = P_offaxis * E_eye * Quad * gameOrtho * v.  aurora operator*(a,b) == math b*a, so this is
+  // gameOrtho * (Quad * (E_eye * P_offaxis)).
+  const auto& fov = g.views[eye].fov;
+  const float l = std::tan(fov.angleLeft);
+  const float r = std::tan(fov.angleRight);
+  const float up = std::tan(fov.angleUp);
+  const float dn = std::tan(fov.angleDown);
+  const float fw = r - l;
+  const float fh = up - dn;
+  if (std::abs(fw) < 1e-6f || std::abs(fh) < 1e-6f) {
+    return gameOrtho; // degenerate fov (shouldn't happen) -> leave the ortho untouched
+  }
+  Mat4x4<float> P{}; // off-axis frustum; clip.w = -z_view. clip.z = 0.5*z_view gives a constant
+  P.m0 = Vec4<float>{2.f / fw, 0.f, (r + l) / fw, 0.f};    // mid-range depth (clip.z/clip.w = -0.5),
+  P.m1 = Vec4<float>{0.f, 2.f / fh, (up + dn) / fh, 0.f};  // safely inside [-w,0] for either Z mode
+  P.m2 = Vec4<float>{0.f, 0.f, 0.5f, 0.f};                 // (the panel is an overlay; exact depth
+  P.m3 = Vec4<float>{0.f, 0.f, -1.f, 0.f};                 //  is irrelevant, must just not clip)
+
+  float R[3][3];
+  quat_to_rotation(g.views[eye].pose.orientation, R); // eye view in metres = inverse(eye pose)
+  const auto& p = g.views[eye].pose.position;
+  Mat4x4<float> E{};
+  E.m0 = Vec4<float>{R[0][0], R[1][0], R[2][0], -(R[0][0] * p.x + R[1][0] * p.y + R[2][0] * p.z)};
+  E.m1 = Vec4<float>{R[0][1], R[1][1], R[2][1], -(R[0][1] * p.x + R[1][1] * p.y + R[2][1] * p.z)};
+  E.m2 = Vec4<float>{R[0][2], R[1][2], R[2][2], -(R[0][2] * p.x + R[1][2] * p.y + R[2][2] * p.z)};
+  E.m3 = Vec4<float>{0.f, 0.f, 0.f, 1.f};
+
+  const float hw = g.menuWidth * 0.5f;
+  const float hh = hw / (g.menuAspect > 0.01f ? g.menuAspect : 1.f);
+  Mat4x4<float> Q{}; // NDC (x,y,*,1) -> LOCAL point: (hw*x, hh*y + height, -distance, 1)
+  Q.m0 = Vec4<float>{hw, 0.f, 0.f, 0.f};
+  Q.m1 = Vec4<float>{0.f, hh, 0.f, g.menuHeight};
+  Q.m2 = Vec4<float>{0.f, 0.f, 0.f, -g.menuDistance};
+  Q.m3 = Vec4<float>{0.f, 0.f, 0.f, 1.f};
+
+  return gameOrtho * (Q * (E * P));
+}
+
 Mat4x4<float> hud_proj(int eye, const Mat4x4<float>& gameOrtho) noexcept {
-  // clip = vec4(v,1) * proj, with clip[j] = dot(v, proj.m_j). For the 2D/HUD ortho layer:
-  // scale X/Y by hudScale (shrink toward centre) and add a per-eye horizontal disparity to
-  // the X row's w-term (clip.x += +/-d, since ortho clip.w == 1) so the flat layer fuses at
-  // a comfortable depth instead of sitting on the near plane.
+  // The 2D/HUD layer is orthographic. Route by the placement layer the game tagged:
+  //   MENU / MESSAGE -> world-locked billboard (menus AND speech/subtitles; look around them).
+  //   HUD            -> head-locked, shrink toward centre (hudScale) + per-eye disparity.
+  // clip = vec4(v,1) * proj, clip[j] = dot(v, proj.m_j); ortho clip.w == 1 so adding +/-d to the X
+  // row's w-term shifts clip.x => per-eye disparity (eye 0 = left -> +d converges in front).
+  if (g.hudLayer != 0 /* MENU or MESSAGE */) {
+    return menu_world_proj(eye, gameOrtho);
+  }
   const float s = g.hudScale;
-  const float d = (eye == 0 ? 1.f : -1.f) * g.hudDisparity; // eye 0 = left -> converge in front
-  const float oy = g.hudOffsetY;                            // NDC vertical shift (+ = up)
+  const float d = (eye == 0 ? 1.f : -1.f) * g.hudDisparity;
+  const float oy = g.hudOffsetY; // NDC vertical shift (+ = up)
   Mat4x4<float> P = gameOrtho;
   P.m0 = Vec4<float>{gameOrtho.m0[0] * s, gameOrtho.m0[1] * s, gameOrtho.m0[2] * s, gameOrtho.m0[3] * s + d};
   P.m1 = Vec4<float>{gameOrtho.m1[0] * s, gameOrtho.m1[1] * s, gameOrtho.m1[2] * s, gameOrtho.m1[3] * s + oy};
@@ -709,6 +831,8 @@ void begin_frame() noexcept {
   g.shouldRender = false;
   g.stereoReady = false;
   g.activeEye = -1;
+  g.hudLayer = 0;        // default HUD; the game flags MENU/MESSAGE groups per frame
+  g.item3dActive = false; // the game re-asserts this around the 3D-item draws each frame
   if (!g.active) {
     // The headset may be connected after launch: periodically retry session setup (cheap when
     // no HMD is present -- it bails at xrGetSystem). The instance is created once at startup.
@@ -761,10 +885,61 @@ void begin_frame() noexcept {
     if (const char* v = std::getenv("AURORA_VR_UI_DISPARITY")) {
       g.uiDisparity = static_cast<float>(std::atof(v));
     }
+    if (const char* v = std::getenv("AURORA_VR_WATER")) {
+      // off/0, reproject/2, center/3, skip/4; mono/1 is the default for anything else.
+      if (v[0] == 'o' || v[0] == '0') {
+        g.waterMode = 0;
+      } else if (v[0] == 'r' || v[0] == '2') {
+        g.waterMode = 2;
+      } else if (v[0] == 'c' || v[0] == '3') {
+        g.waterMode = 3;
+      } else if (v[0] == 's' || v[0] == '4') {
+        g.waterMode = 4;
+      } else {
+        g.waterMode = 1;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_MENU_DISTANCE")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.menuDistance = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_MENU_HEIGHT")) {
+      g.menuHeight = static_cast<float>(std::atof(v));
+    }
+    if (const char* v = std::getenv("AURORA_VR_MENU_WIDTH")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.menuWidth = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_MENU_ASPECT")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.menuAspect = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_SPEECH_SCALE")) {
+      const float f = static_cast<float>(std::atof(v));
+      if (f > 0.f) {
+        g.speechScale = f;
+      }
+    }
+    if (const char* v = std::getenv("AURORA_VR_SPEECH_DISPARITY")) {
+      g.speechDisparity = static_cast<float>(std::atof(v));
+    }
+    if (const char* v = std::getenv("AURORA_VR_LOCK_ITEMS")) {
+      g.lockItems = v[0] != '0';
+    }
+    static const char* const kWaterModeName[] = {"off (portal)", "mono (freeze)", "reproject",
+                                                 "center (cyclopean)", "skip"};
     Log.info("OpenXR stereo render-twice {} (SCALE={} units/m, IPD_SCALE={}, skipShadows={}, hudDisparity={}, "
-             "hudScale={}, hudOffsetY={}, uiScale={}, uiDisparity={})",
+             "hudScale={}, hudOffsetY={}, uiScale={}, uiDisparity={}, water={}, menu[dist={} h={} w={} aspect={}], "
+             "speech[scale={} disp={}], lockItems={})",
              g.stereoEnabled ? "ENABLED" : "disabled (mono copy)", g.gameUnitsPerMeter, g.ipdScale, g.skipShadows,
-             g.hudDisparity, g.hudScale, g.hudOffsetY, g.uiScale, g.uiDisparity);
+             g.hudDisparity, g.hudScale, g.hudOffsetY, g.uiScale, g.uiDisparity, kWaterModeName[g.waterMode],
+             g.menuDistance, g.menuHeight, g.menuWidth, g.menuAspect, g.speechScale, g.speechDisparity, g.lockItems);
   }
 
   poll_events();

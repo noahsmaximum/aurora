@@ -357,6 +357,62 @@ static u32 line_texcoord_mask() noexcept {
   return mask;
 }
 
+#ifdef AURORA_ENABLE_OPENXR
+// True if this draw samples a texture copied from the main EFB THIS frame -- the source of
+// screen-space reflection/refraction (water). Shadow maps and bloom intermediates resolve from
+// offscreen passes, so they are excluded and keep their own projection.
+static bool xr_samples_efb_copy_this_frame(const ShaderInfo& info) {
+  for (size_t i = 0; i < info.sampledTextures.size(); ++i) {
+    if (!info.sampledTextures.test(i)) {
+      continue;
+    }
+    const auto& tex = get_texture(static_cast<GXTexMapID>(i));
+    if (tex.ref && tex.ref->lastResolveFrame == gfx::current_frame() && tex.ref->lastResolveFromEfb) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static float xr_dot4(const Vec4<float>& a, const Vec4<float>& b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+}
+static Vec4<float> xr_scale4(float s, const Vec4<float>& v) {
+  return Vec4<float>{s * v[0], s * v[1], s * v[2], s * v[3]};
+}
+
+// Least-squares decompose a stored projective-texgen row S into S ~= u*A + v*B, where A and B are
+// rows of the clip-space transform proj*modelview. This recovers the game's exact screen-space
+// texture scale-bias (TP uses 0.49/0.5 etc.) WITHOUT assuming its constants, and the relative
+// residual it returns measures how well S is actually "scale-bias of the camera clip position":
+// a large residual means this is NOT a screen-space-with-camera-proj texgen (e.g. a shadow's light
+// projection, or our modelview guess is wrong), so the caller leaves it untouched.
+struct XrRowFit {
+  float u = 0.f;
+  float v = 0.f;
+  float residual = 1e30f;
+};
+static XrRowFit xr_fit_row(const Vec4<float>& S, const Vec4<float>& A, const Vec4<float>& B) {
+  const float aa = xr_dot4(A, A), ab = xr_dot4(A, B), bb = xr_dot4(B, B);
+  const float det = aa * bb - ab * ab;
+  XrRowFit f;
+  if (std::fabs(det) < 1e-20f) {
+    return f;
+  }
+  const float as = xr_dot4(A, S), bs = xr_dot4(B, S);
+  f.u = (bb * as - ab * bs) / det;
+  f.v = (aa * bs - ab * as) / det;
+  float r2 = 0.f, s2 = 0.f;
+  for (int c = 0; c < 4; ++c) {
+    const float e = f.u * A[c] + f.v * B[c] - S[c];
+    r2 += e * e;
+    s2 += S[c] * S[c];
+  }
+  f.residual = s2 > 1e-20f ? std::sqrt(r2 / s2) : std::sqrt(r2);
+  return f;
+}
+#endif
+
 gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRanges& ranges,
                          uint32_t eyeUniformOffset[2]) noexcept {
   ZoneScoped;
@@ -508,13 +564,137 @@ gfx::Range build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGroupRa
     if (isPerspective) {
       gfx::note_main_scene_draw();
     }
-    for (int eye = 0; eye < 2; ++eye) {
-      auto [eyeBuf, eyeRange] = gfx::map_uniform(info.uniformSize);
-      std::memcpy(eyeBuf.data(), buf.data(), range.size);
-      const Mat4x4<float> projEye =
-          isPerspective ? xr::eye_proj(eye, g_gxState.proj) : xr::hud_proj(eye, g_gxState.proj);
-      std::memcpy(eyeBuf.data() + projByteOffset, &projEye, sizeof(projEye));
-      eyeUniformOffset[eye] = eyeRange.offset;
+    // Screen-space projective texturing (water reflection/refraction) bakes the camera projection
+    // into its texgen via the VIEW matrix (texMtx = scalebias*LightPerspective(cam fov)*viewMtx),
+    // which Aurora can't reconstruct per-eye (it has the geometry's modelview, not the bare view,
+    // and the texgen has already dropped per-vertex depth). Detected as a perspective draw that
+    // samples a THIS-FRAME EFB copy (shadow maps resolve from offscreen, so their light-space
+    // projection is left alone). AURORA_VR_WATER chooses how the draw is rendered in stereo:
+    //   off       -> per-eye geometry + mono texgen = the original "portal" (per-eye surface, zero-
+    //                disparity reflection); for A/B only.
+    //   mono      -> game projection in both eyes: no portal, but screen/head-LOCKED ("frozen"
+    //                patch -- the game proj has no headset pose).
+    //   reproject -> per-eye geometry + a least-squares-rebuilt per-eye texgen. Only correct when
+    //                the geometry's modelview == the texgen's view (often false here) -> can portal.
+    //   center    -> cyclopean projection in BOTH eyes + mono texgen. Head-tracked but the geometry
+    //                projection no longer matches the (camera-locked) texgen, so a screen-space
+    //                reprojection effect SHEARS/warps. Not recommended; debug only.
+    //   skip      -> cull the draw entirely in stereo (no reflection/distortion; clean but flat).
+    // The geometry projection and the texgen MUST match or the sampled framebuffer shears across the
+    // mesh; the texgen can't be rebuilt (it bakes the camera VIEW, which Aurora lacks), so the only
+    // matched options are mono (correct, screen-locked) and skip (gone).
+    const int waterMode = isPerspective ? xr::water_mode() : 0; // 0=off 1=mono 2=reproject 3=center 4=skip
+    const bool waterCandidate = waterMode != 0 && xr_samples_efb_copy_this_frame(info);
+    const bool freezeGeometry = waterCandidate && waterMode == 1; // mono
+    const bool centerGeometry = waterCandidate && waterMode == 3; // cyclopean position, mono texgen
+    const bool reprojectTexgen = waterCandidate && waterMode == 2; // fit-based per-eye texgen
+    const bool skipDraw = waterCandidate && waterMode == 4;        // cull in stereo
+    u32 reprojMtx[MaxTexCoord];
+    float reprojA[MaxTexCoord], reprojB[MaxTexCoord], reprojC[MaxTexCoord], reprojD[MaxTexCoord],
+        reprojE[MaxTexCoord];
+    int reprojCount = 0;
+    Mat4x4<float> texgenMv4{};
+    if (reprojectTexgen) {
+      const Mat3x4<float>& mv3 = g_gxState.pnMtx[g_gxState.currentPnMtx].pos;
+      texgenMv4 = Mat4x4<float>{mv3.m0, mv3.m1, mv3.m2, Vec4<float>{0.f, 0.f, 0.f, 1.f}};
+      const Mat4x4<float> KP = texgenMv4 * g_gxState.proj; // math proj*MV; rows m0=x, m1=y, m3=w
+      const float ww = xr_dot4(KP.m3, KP.m3);
+      constexpr float kEps = 5e-3f; // relative residual threshold
+      for (size_t tc = 0; tc < info.sampledTexCoords.size(); ++tc) {
+        if (!info.sampledTexCoords.test(tc)) {
+          continue;
+        }
+        const auto& tcg = g_gxState.tcgs[tc];
+        if (tcg.type != GX_TG_MTX3x4 || tcg.src != GX_TG_POS || tcg.mtx == GX_IDENTITY) {
+          continue;
+        }
+        if (info.indexAttr.test(GX_VA_TEX0MTXIDX + tc)) {
+          continue; // per-vertex texmtx index -> matrix isn't static, skip
+        }
+        const u32 texMtxIdx = static_cast<u32>(tcg.mtx) / 3u; // index into postex_mtx (pos mtxs first)
+        if (texMtxIdx < MaxPnMtx || texMtxIdx - MaxPnMtx >= MaxTexMtx) {
+          continue;
+        }
+        const u32 m = texMtxIdx - MaxPnMtx;
+        const Mat3x4<float>& tm = g_gxState.texMtxs[m];
+        // s ~= a*clip.x + b*clip.w ; t ~= c*clip.y + d*clip.w ; q ~= e*clip.w
+        const XrRowFit fs = xr_fit_row(tm.m0, KP.m0, KP.m3);
+        const XrRowFit ft = xr_fit_row(tm.m1, KP.m1, KP.m3);
+        const float e = ww > 1e-20f ? xr_dot4(KP.m3, tm.m2) / ww : 0.f;
+        float qr2 = 0.f, qs2 = 0.f;
+        for (int c = 0; c < 4; ++c) {
+          const float er = e * KP.m3[c] - tm.m2[c];
+          qr2 += er * er;
+          qs2 += tm.m2[c] * tm.m2[c];
+        }
+        const float qres = qs2 > 1e-20f ? std::sqrt(qr2 / qs2) : std::sqrt(qr2);
+        if (fs.residual < kEps && ft.residual < kEps && qres < kEps) {
+          reprojMtx[reprojCount] = m;
+          reprojA[reprojCount] = fs.u;
+          reprojB[reprojCount] = fs.v;
+          reprojC[reprojCount] = ft.u;
+          reprojD[reprojCount] = ft.v;
+          reprojE[reprojCount] = e;
+          ++reprojCount;
+        }
+      }
+    }
+
+    if (freezeGeometry) {
+      // Leave eyeUniformOffset aliased to the mono uniform (set above): identical in both eyes,
+      // but with the game projection (no headset pose) -> screen/head-locked ("frozen").
+    } else if (centerGeometry) {
+      // Cyclopean projection in BOTH eyes + the original (mono) texgen. Head-tracked, but the
+      // geometry projection no longer matches the camera-locked texgen -> screen-space effects
+      // shear. Debug only.
+      auto [cBuf, cRange] = gfx::map_uniform(info.uniformSize);
+      std::memcpy(cBuf.data(), buf.data(), range.size);
+      const Mat4x4<float> centerP = xr::center_proj(g_gxState.proj);
+      std::memcpy(cBuf.data() + projByteOffset, &centerP, sizeof(centerP));
+      eyeUniformOffset[0] = cRange.offset;
+      eyeUniformOffset[1] = cRange.offset;
+    } else if (skipDraw) {
+      // Cull the draw in stereo: replace the projection with one that sends every vertex behind the
+      // near plane (clip.w < 0) so the triangles are clipped away. Removes the reflection/distortion
+      // layer entirely (clean, but the water loses its reflection). Only affects the eye RTs.
+      auto [sBuf, sRange] = gfx::map_uniform(info.uniformSize);
+      std::memcpy(sBuf.data(), buf.data(), range.size);
+      const Mat4x4<float> cull{Vec4<float>{0.f, 0.f, 0.f, 0.f}, Vec4<float>{0.f, 0.f, 0.f, 0.f},
+                               Vec4<float>{0.f, 0.f, 0.f, 0.f}, Vec4<float>{0.f, 0.f, 0.f, -1.f}};
+      std::memcpy(sBuf.data() + projByteOffset, &cull, sizeof(cull));
+      eyeUniformOffset[0] = sRange.offset;
+      eyeUniformOffset[1] = sRange.offset;
+    } else {
+      // Per-eye geometry (off, reproject, and every non-water draw). reproject also overwrites the
+      // matched screen-space texgen(s) with the per-eye rebuild.
+      for (int eye = 0; eye < 2; ++eye) {
+        auto [eyeBuf, eyeRange] = gfx::map_uniform(info.uniformSize);
+        std::memcpy(eyeBuf.data(), buf.data(), range.size);
+        // Perspective: world-locked 3D menu items map their framed view onto the same world panel
+        // as the 2D menu (menu_world_proj with the item's own projection); everything else = eye_proj.
+        // Orthographic: hud_proj routes by layer (HUD float / MENU+MESSAGE world-lock).
+        const Mat4x4<float> projEye =
+            isPerspective ? (xr::item3d_locked() ? xr::menu_world_proj(eye, g_gxState.proj)
+                                                 : xr::eye_proj(eye, g_gxState.proj))
+                          : xr::hud_proj(eye, g_gxState.proj);
+        std::memcpy(eyeBuf.data() + projByteOffset, &projEye, sizeof(projEye));
+        if (reprojCount > 0) {
+          const Mat4x4<float> KE = texgenMv4 * projEye; // math eyeClip*MV; rows m0=x, m1=y, m3=w
+          for (int k = 0; k < reprojCount; ++k) {
+            const Mat3x4<float> eyeTexgen{
+                xr_scale4(reprojA[k], KE.m0) + xr_scale4(reprojB[k], KE.m3),
+                xr_scale4(reprojC[k], KE.m1) + xr_scale4(reprojD[k], KE.m3),
+                xr_scale4(reprojE[k], KE.m3),
+            };
+            const uint32_t texMtxByteOffset =
+                projByteOffset + static_cast<uint32_t>(sizeof(Mat4x4<float>)) +
+                MaxPnMtx * static_cast<uint32_t>(sizeof(Mat3x4<float>)) +
+                reprojMtx[k] * static_cast<uint32_t>(sizeof(Mat3x4<float>));
+            std::memcpy(eyeBuf.data() + texMtxByteOffset, &eyeTexgen, sizeof(eyeTexgen));
+          }
+        }
+        eyeUniformOffset[eye] = eyeRange.offset;
+      }
     }
   }
 #endif

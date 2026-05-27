@@ -468,3 +468,17 @@ void aurora_set_resampler(AuroraSampler sampler) {
   (void)sampler;
 #endif
 }
+void aurora_xr_set_hud_layer(AuroraXrHudLayer layer) {
+#ifdef AURORA_ENABLE_OPENXR
+  aurora::xr::set_hud_layer(static_cast<int>(layer));
+#else
+  (void)layer;
+#endif
+}
+void aurora_xr_set_item3d_view(const float* mtx3x4) {
+#ifdef AURORA_ENABLE_OPENXR
+  aurora::xr::set_item3d_view(mtx3x4);
+#else
+  (void)mtx3x4;
+#endif
+}

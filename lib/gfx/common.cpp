@@ -272,6 +272,10 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
     // Mark as scene-derived this frame so the OpenXR HUD-depth path won't treat composites
     // that sample it (bloom/glow/atmosphere) as HUD sprites.
     texture->lastResolveFrame = g_frameIndex;
+    // Screen-space reflection/refraction (water) copies the main EFB; shadow maps and bloom
+    // intermediates resolve from offscreen scratch passes. The OpenXR per-eye path uses this to
+    // reproject ONLY screen-space projective texturing and leave shadow light-projection alone.
+    texture->lastResolveFromEfb = !prevPass.offscreen;
   }
   prevPass.resolveTarget = std::move(texture);
   prevPass.resolveRect = rect;
